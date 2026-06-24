@@ -160,6 +160,32 @@ class LLMGuardPlugin(Star):
                 self.group_buffer,
             )
             if not result.blocked:
+                if result.keyword_cleared_by_llm:
+                    # 关键词命中但 LLM 复核通过：写一条"LLM复核放行"记录 + 日志
+                    record = {
+                        "created_at": now_ms(),
+                        "platform": event.get_platform_name() or "",
+                        "unified_msg_origin": event.unified_msg_origin or "",
+                        "session_id": event.session_id or "",
+                        "group_id": event.get_group_id() or "",
+                        "sender_id": event.get_sender_id() or "",
+                        "sender_name": event.get_sender_name() or "",
+                        "raw_text": result.raw_text or event.message_str or "",
+                        "reason_type": "keyword_cleared",
+                        "matched_keyword": result.matched_keyword or "",
+                        "llm_reason": result.llm_reason or "",
+                        "status": "handled",
+                        "note": "关键词命中，LLM 复核通过，已放行",
+                    }
+                    try:
+                        await self.storage.add_violation(record)
+                    except Exception as e:
+                        logger.warning(f"llm_guard 写LLM复核放行记录失败: {e}")
+                    logger.info(
+                        f"llm_guard LLM复核放行: keyword={result.matched_keyword!r} "
+                        f"llm_reason={result.llm_reason!r} "
+                        f"sender={record['sender_id']} text={result.raw_text!r}"
+                    )
                 # 未阻断（含放行与被豁免跳过）：原 LLM 流程继续，不 stop。
                 return
 

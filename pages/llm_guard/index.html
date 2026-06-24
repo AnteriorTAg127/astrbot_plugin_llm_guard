@@ -685,6 +685,7 @@
             <option value="">全部</option>
             <option value="keyword">关键词 keyword</option>
             <option value="llm">LLM 判定 llm</option>
+            <option value="keyword_cleared">关键词→LLM放行 keyword_cleared</option>
           </select>
         </div>
         <div class="toolbar-field">
@@ -1319,7 +1320,7 @@
           tr.className = "row-data";
           tr.dataset.rid = row.id;
 
-          // 原因显示：keyword 显示命中词，llm 显示理由
+          // 原因显示：keyword 显示命中词，llm 显示理由，keyword_cleared 显示命中词+LLM理由
           let reasonHtml;
           let typeBadge;
           if (row.reason_type === "keyword") {
@@ -1330,6 +1331,11 @@
             typeBadge = '<span class="badge badge-type-llm">LLM</span>';
             reasonHtml =
               typeBadge + " " + escapeHtml(row.llm_reason || "(无理由)");
+          } else if (row.reason_type === "keyword_cleared") {
+            typeBadge = '<span class="badge" style="background:rgba(16,185,129,0.15);color:#10b981">关键词→LLM放行</span>';
+            reasonHtml =
+              typeBadge + " " + escapeHtml(row.matched_keyword || "") +
+              (row.llm_reason ? " → " + escapeHtml(row.llm_reason) : "");
           } else {
             reasonHtml = escapeHtml(row.reason_type || "-");
           }
@@ -1426,6 +1432,12 @@
         } else if (row.reason_type === "llm") {
           reasonDetail =
             "<div class='detail-section-title'>LLM 判定理由</div>" +
+            "<div class='detail-raw'>" + escapeHtml(row.llm_reason || "(空)") + "</div>";
+        } else if (row.reason_type === "keyword_cleared") {
+          reasonDetail =
+            "<div class='detail-section-title'>命中关键词（LLM复核通过放行）</div>" +
+            "<div class='detail-raw'>命中词：" + escapeHtml(row.matched_keyword || "(空)") + "</div>" +
+            "<div style='margin-top:6px' class='detail-section-title'>LLM 复核理由</div>" +
             "<div class='detail-raw'>" + escapeHtml(row.llm_reason || "(空)") + "</div>";
         }
 

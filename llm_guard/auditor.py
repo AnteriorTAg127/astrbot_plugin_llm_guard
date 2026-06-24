@@ -41,6 +41,8 @@ class AuditResult:
         matched_keyword: 关键词命中时填命中词原样，否则空串。
         llm_reason: LLM 判定不合规时填理由，否则空串。
         raw_text: 被审查的原始消息纯文本，便于 main 写违规记录。
+        keyword_cleared_by_llm: 关键词命中但 LLM 复核通过，标记为放行
+            （main 据此写一条 "LLM复核放行" 记录）。
     """
 
     blocked: bool = False
@@ -49,6 +51,7 @@ class AuditResult:
     matched_keyword: str = ""
     llm_reason: str = ""
     raw_text: str = ""
+    keyword_cleared_by_llm: bool = False
 
 
 async def audit(  # noqa: PLR0913 - 参数为编排所需依赖，集中注入便于测试与解耦
@@ -101,10 +104,31 @@ async def audit(  # noqa: PLR0913 - 参数为编排所需依赖，集中注入�
         if sender_id and sender_id in whitelist:
             return AuditResult(skipped=True, raw_text=raw_text)
 
-        # --- 关键词初筛（确定性，免 LLM 开销）---
+        # --- 关键词初筛 → 命中后触发 LLM 复核 ---
         if config.keyword_block_enabled:
             matched = matcher.match(raw_text)
             if matched:
+                if config.llm_judge_enabled:
+                    # 关键词命中后，继续 LLM 复核：合规则放行，不合规才阻断
+                    ok, reason = await judge(event, context, config, group_buffer)
+                    if ok:
+                        # LLM 复核通过：放行，标记 keyword_cleared_by_llm
+                        return AuditResult(
+                            blocked=False,
+                            matched_keyword=matched,
+                            llm_reason=reason or "",
+                            raw_text=raw_text,
+                            keyword_cleared_by_llm=True,
+                        )
+                    # LLM 复核也未通过：阻断，记关键词+LLM双重原因
+                    return AuditResult(
+                        blocked=True,
+                        reason_type="keyword",
+                        matched_keyword=matched,
+                        llm_reason=reason or "",
+                        raw_text=raw_text,
+                    )
+                # LLM 复核未开启：直接阻断
                 return AuditResult(
                     blocked=True,
                     reason_type="keyword",
