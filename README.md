@@ -13,7 +13,11 @@
 
 ## 安装
 
-在 AstrBot 插件市场搜索 `astrbot_plugin_llm_guard` 安装，或手动克隆到 `data/plugins/`。
+在 AstrBot 插件市场搜索 `astrbot_plugin_llm_guard` 安装，或手动克隆到 `data/plugins/`：
+
+```
+git clone https://github.com/AnteriorTAg127/astrbot_plugin_llm_guard.git
+```
 
 ## 指令
 

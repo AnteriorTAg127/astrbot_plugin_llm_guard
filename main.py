@@ -1,5 +1,7 @@
 """LLM Guard 插件入口（main.py）。
 
+GitHub: https://github.com/AnteriorTAg127/astrbot_plugin_llm_guard
+
 本模块仅做编排：在 ``on_llm_request`` 钩子内调用审查链路、用群消息监听器
 维护群聊原始消息环形缓冲、提供 ``/llm_guard`` 管理员指令组，并在初始化时
 注册 Web API。所有业务逻辑分落在 ``llm_guard`` 子包各模块中，本文件不内联
