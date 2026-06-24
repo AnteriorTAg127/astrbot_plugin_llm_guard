@@ -1,6 +1,12 @@
-name: helloworld # 插件唯一识别名，以 astrbot_plugin_ 前缀开头
-display_name: helloworld # 用于展示的名字，可以是方便人类阅读的名字（需要版本 >= v4.5.0，低版本不会报错，请放心填写）
-desc: AstrBot 插件示例。 # 插件简短描述
-version: v1.3.0 # 插件版本号。格式：v1.1.1 或者 v1.1
-author: Soulter # 作者
-repo: https://github.com/Soulter/helloworld # 插件的仓库地址
+name: llm_guard # 插件名（display name，不带 astrbot_plugin_ 前缀）
+display_name: LLM Guard - LLM 审查
+desc: LLM 关键词与语义审查系统，群聊消息进入 LLM 前做关键词初筛与 LLM 兜底判定，违规自动阻断并在 Web 面板记录可按群查询。
+version: 1.0.2
+author: AnteriorTag127 # git user from repo
+repo: "" # 留空或占位
+alice: "" # 别名，可留空字符串
+type: plugin # 插件类型标识
+help: |
+  群聊内容审查插件。命中违规关键词或经 LLM 判定不合规的消息会被自动阻断并记录到 Web 面板。
+  管理员指令：/llm_guard status|on|off|judge on/off|kw list|kw add <word>|kw del <word>|reload
+  Web 面板提供违规记录查询（可按群筛选）、关键词管理与配置修改。

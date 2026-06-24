@@ -1,0 +1,2191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LLM Guard · 内容审查管理</title>
+  <style>
+    /* ============================================================
+     * CSS 变量：亮色（默认）与暗色（[data-theme="dark"]）覆盖
+     * bridge SDK 会在 <html> 上维护 data-theme 属性
+     * ============================================================ */
+    :root {
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --surface-2: #f0f2f5;
+      --surface-3: #e9ecef;
+      --text: #1a1a2e;
+      --text-2: #6b7280;
+      --border: #e5e7eb;
+      --primary: #4f46e5;
+      --primary-hover: #4338ca;
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --info: #3b82f6;
+      --radius: 8px;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC",
+        "Microsoft YaHei", sans-serif;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #334155;
+      --surface-3: #475569;
+      --text: #f1f5f9;
+      --text-2: #94a3b8;
+      --border: #334155;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+
+    #app {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 12px;
+    }
+
+    /* ── 顶部标题栏 ── */
+    .app-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .app-header h1 {
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .header-status {
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .header-status .stat-pill {
+      display: inline-block;
+      background: var(--surface-2);
+      padding: 2px 10px;
+      border-radius: 12px;
+      margin-left: 8px;
+      color: var(--text);
+    }
+
+    /* ── Tab 导航 ── */
+    .tabs {
+      display: flex;
+      gap: 2px;
+      margin-bottom: 0;
+    }
+    .tab {
+      padding: 8px 18px;
+      border: 1px solid var(--border);
+      border-bottom: none;
+      background: var(--surface-2);
+      color: var(--text-2);
+      cursor: pointer;
+      border-radius: var(--radius) var(--radius) 0 0;
+      font-size: 13px;
+      transition: background 0.15s;
+    }
+    .tab:hover {
+      background: var(--surface-3);
+    }
+    .tab.active {
+      background: var(--surface);
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* ── 面板容器 ── */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0 var(--radius) var(--radius) var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow);
+      margin-bottom: 12px;
+    }
+    .panel.hidden {
+      display: none;
+    }
+
+    /* ── 表单 ── */
+    .form-group {
+      margin-bottom: 14px;
+    }
+    .form-label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .form-hint {
+      font-size: 12px;
+      color: var(--text-2);
+      margin-bottom: 6px;
+    }
+    .form-input,
+    .form-select,
+    .form-textarea {
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      width: 100%;
+      font-family: inherit;
+    }
+    .form-input:focus,
+    .form-select:focus,
+    .form-textarea:focus {
+      outline: none;
+      border-color: var(--primary);
+    }
+    .form-textarea {
+      resize: vertical;
+      min-height: 60px;
+      line-height: 1.5;
+    }
+    .form-textarea.lg {
+      min-height: 120px;
+    }
+    .inline-inputs {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .inline-inputs .form-group {
+      flex: 1;
+      min-width: 160px;
+      margin-bottom: 0;
+    }
+
+    /* ── 工具栏 ── */
+    .panel-toolbar {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+      align-items: flex-end;
+    }
+    .panel-toolbar .form-group {
+      margin-bottom: 0;
+    }
+    .toolbar-field {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .toolbar-field label {
+      font-size: 11px;
+      color: var(--text-2);
+    }
+
+    /* ── 按钮 ── */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 6px 12px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 0.15s;
+      white-space: nowrap;
+    }
+    .btn:hover {
+      background: var(--surface-2);
+    }
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+    .btn-danger {
+      color: var(--danger);
+      border-color: var(--border);
+    }
+    .btn-danger:hover {
+      background: var(--danger);
+      color: #fff;
+      border-color: var(--danger);
+    }
+    .btn-sm {
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+
+    /* ── 开关 toggle ── */
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .toggle {
+      position: relative;
+      display: inline-block;
+      width: 44px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+    .toggle input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      transition: 0.2s;
+    }
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 2px;
+      bottom: 2px;
+      background: #fff;
+      border-radius: 50%;
+      transition: 0.2s;
+    }
+    .toggle input:checked + .slider {
+      background: var(--primary);
+      border-color: var(--primary);
+    }
+    .toggle input:checked + .slider:before {
+      transform: translateX(20px);
+    }
+    .toggle-label {
+      font-size: 13px;
+    }
+
+    /* ── 数据表格 ── */
+    .table-wrap {
+      overflow-x: auto;
+    }
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    .data-table th {
+      text-align: left;
+      padding: 8px 8px;
+      border-bottom: 2px solid var(--border);
+      font-weight: 600;
+      white-space: nowrap;
+      color: var(--text-2);
+    }
+    .data-table td {
+      padding: 8px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .data-table tr.row-data:hover {
+      background: var(--surface-2);
+    }
+    .data-table tr.row-detail {
+      background: var(--surface-2);
+    }
+    .cell-time {
+      font-size: 12px;
+      white-space: nowrap;
+      color: var(--text-2);
+    }
+    .cell-msg {
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cell-reason {
+      color: var(--danger);
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cell-actions {
+      white-space: nowrap;
+    }
+
+    /* ── 状态徽章 ── */
+    .badge {
+      display: inline-block;
+      padding: 1px 8px;
+      border-radius: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-pending {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--warn);
+    }
+    .badge-handled {
+      background: rgba(59, 130, 246, 0.15);
+      color: var(--info);
+    }
+    .badge-false_positive {
+      background: rgba(107, 114, 128, 0.15);
+      color: var(--text-2);
+    }
+    .badge-confirmed {
+      background: rgba(239, 68, 68, 0.15);
+      color: var(--danger);
+    }
+    .badge-regex {
+      background: rgba(79, 70, 229, 0.15);
+      color: var(--primary);
+    }
+    .badge-type-keyword {
+      background: rgba(239, 68, 68, 0.12);
+      color: var(--danger);
+    }
+    .badge-type-llm {
+      background: rgba(168, 85, 247, 0.12);
+      color: #a855f7;
+    }
+    .badge-new {
+      background: rgba(16, 185, 129, 0.15);
+      color: var(--success);
+    }
+    .badge-exists {
+      background: rgba(107, 114, 128, 0.15);
+      color: var(--text-2);
+    }
+    .badge-conflict {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--warn);
+    }
+
+    /* ── 关键词导入 ── */
+    .import-file-table td,
+    .import-file-table th {
+      vertical-align: middle;
+    }
+    .preview-table-wrap {
+      max-height: 400px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .preview-table-wrap table {
+      margin-bottom: 0;
+    }
+    .import-summary {
+      display: flex;
+      gap: 16px;
+      font-size: 13px;
+      padding: 8px 12px;
+      background: var(--surface-2);
+      border-radius: 4px;
+      flex-wrap: wrap;
+    }
+    .import-summary .sum-item {
+      white-space: nowrap;
+    }
+    .import-summary .sum-val {
+      font-weight: 700;
+    }
+    .import-result {
+      padding: 12px;
+      border-radius: 4px;
+      font-size: 13px;
+      background: var(--surface-2);
+      line-height: 1.6;
+    }
+    .import-result .result-title {
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .import-result .result-errors {
+      margin-top: 8px;
+      color: var(--danger);
+    }
+    .import-select-sm {
+      padding: 2px 6px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      font-family: inherit;
+    }
+
+    /* ── 关键词列表 ── */
+    .keyword-input-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    .keyword-input-row .form-input {
+      flex: 1;
+    }
+    .keyword-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .keyword-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      font-size: 12px;
+      border: 1px solid var(--border);
+    }
+    .keyword-tag .kw-text {
+      max-width: 320px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .keyword-tag button {
+      background: none;
+      border: none;
+      color: var(--danger);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+      padding: 0;
+    }
+    .keyword-tag button:hover {
+      color: var(--danger-hover);
+    }
+    .keyword-empty {
+      font-size: 12px;
+      color: var(--text-2);
+      margin-top: 6px;
+    }
+    .keyword-count {
+      font-size: 12px;
+      color: var(--text-2);
+      margin-bottom: 10px;
+    }
+
+    /* ── 分页 ── */
+    .pagination {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 12px;
+      margin-top: 12px;
+      font-size: 13px;
+    }
+    .page-info {
+      color: var(--text-2);
+    }
+
+    /* ── 空状态 / 加载中 ── */
+    .empty,
+    .loading {
+      padding: 30px;
+      text-align: center;
+      color: var(--text-2);
+      font-size: 13px;
+    }
+
+    /* ── 详情展开块 ── */
+    .detail-box {
+      padding: 12px;
+      background: var(--surface);
+      border-radius: 4px;
+    }
+    .detail-grid {
+      display: grid;
+      grid-template-columns: 90px 1fr 90px 1fr;
+      gap: 6px 12px;
+      font-size: 12px;
+      margin-bottom: 10px;
+    }
+    .detail-grid .dl-label {
+      color: var(--text-2);
+      font-weight: 600;
+    }
+    .detail-grid .dl-value {
+      word-break: break-all;
+    }
+    .detail-raw {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px;
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin-bottom: 10px;
+      max-height: 200px;
+      overflow-y: auto;
+    }
+    .detail-section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-2);
+      margin-bottom: 4px;
+    }
+    .status-edit-row {
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+    .status-edit-row .form-group {
+      margin-bottom: 0;
+    }
+    .status-edit-row .toolbar-field {
+      min-width: 140px;
+    }
+
+    /* ── Toast 提示 ── */
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 8px 16px;
+      border-radius: var(--radius);
+      font-size: 13px;
+      z-index: 2000;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+      animation: slideUp 0.2s ease;
+      max-width: 80%;
+      text-align: center;
+    }
+    .toast-info {
+      background: var(--info);
+      color: #fff;
+    }
+    .toast-success {
+      background: var(--success);
+      color: #fff;
+    }
+    .toast-error {
+      background: var(--danger);
+      color: #fff;
+    }
+
+    @keyframes slideUp {
+      from {
+        opacity: 0;
+        transform: translateX(-50%) translateY(10px);
+      }
+      to {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+    }
+
+    /* ── 配置分组 ── */
+    .config-section {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .config-section-title {
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      color: var(--primary);
+    }
+
+    /* ── 颜色块（行内操作分隔） ── */
+    .op-sep {
+      color: var(--border);
+      margin: 0 2px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <!-- 顶部标题 + 顶部统计 -->
+    <header class="app-header">
+      <h1>LLM Guard · 内容审查管理</h1>
+      <span class="header-status" id="header-status">
+        <span class="stat-pill" id="stat-24h" title="近 24 小时违规数">近 24h：-</span>
+        <span class="stat-pill" id="stat-total" title="违规记录总数">总计：-</span>
+      </span>
+    </header>
+
+    <!-- Tab 导航 -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="records">违规记录</button>
+      <button class="tab" data-tab="keywords">关键词管理</button>
+      <button class="tab" data-tab="config">配置</button>
+      <button class="tab" data-tab="import">关键词导入</button>
+    </nav>
+
+    <!-- ============================================================
+         Tab 1：违规记录
+         ============================================================ -->
+    <section class="panel" id="panel-records">
+      <!-- 筛选栏 -->
+      <div class="panel-toolbar">
+        <div class="toolbar-field">
+          <label for="filter-group">群</label>
+          <select id="filter-group" class="form-select" style="min-width: 150px">
+            <option value="">全部群</option>
+          </select>
+        </div>
+        <div class="toolbar-field">
+          <label for="filter-status">状态</label>
+          <select id="filter-status" class="form-select">
+            <option value="">全部</option>
+            <option value="pending">待处理 pending</option>
+            <option value="handled">已处理 handled</option>
+            <option value="false_positive">误报 false_positive</option>
+            <option value="confirmed">确认违规 confirmed</option>
+          </select>
+        </div>
+        <div class="toolbar-field">
+          <label for="filter-reason">原因类型</label>
+          <select id="filter-reason" class="form-select">
+            <option value="">全部</option>
+            <option value="keyword">关键词 keyword</option>
+            <option value="llm">LLM 判定 llm</option>
+          </select>
+        </div>
+        <div class="toolbar-field">
+          <label for="filter-start">开始时间</label>
+          <input id="filter-start" class="form-input" type="datetime-local" />
+        </div>
+        <div class="toolbar-field">
+          <label for="filter-end">结束时间</label>
+          <input id="filter-end" class="form-input" type="datetime-local" />
+        </div>
+        <div class="toolbar-field">
+          <label for="filter-pagesize">每页</label>
+          <select id="filter-pagesize" class="form-select">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+          </select>
+        </div>
+        <button class="btn btn-primary" id="btn-search">查询</button>
+        <button class="btn" id="btn-reset-filter">重置</button>
+      </div>
+
+      <!-- 加载中 / 空状态 -->
+      <div id="records-loading" class="loading" style="display: none">加载中...</div>
+      <div id="records-empty" class="empty" style="display: none">暂无违规记录</div>
+
+      <!-- 记录表格 -->
+      <div class="table-wrap" id="records-table-wrap" style="display: none">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>平台</th>
+              <th>群</th>
+              <th>发送者</th>
+              <th>原因</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="records-tbody"></tbody>
+        </table>
+      </div>
+
+      <!-- 分页 -->
+      <div id="records-pagination" class="pagination" style="display: none">
+        <button class="btn btn-sm" id="btn-prev">上一页</button>
+        <span class="page-info" id="page-indicator"></span>
+        <button class="btn btn-sm" id="btn-next">下一页</button>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         Tab 2：关键词管理
+         ============================================================ -->
+    <section class="panel hidden" id="panel-keywords">
+      <div class="form-hint" style="margin-bottom: 10px">
+        直接输入关键词（子串匹配）；用 <code>/正则/</code> 形式添加正则，如
+        <code>/敏感\d+/</code>。添加后会自动重载匹配器并立即生效。
+      </div>
+      <div class="keyword-input-row">
+        <input
+          id="keyword-input"
+          class="form-input"
+          type="text"
+          placeholder='直接输入关键词；用 /正则/ 形式添加正则，如 /敏感\d+/'
+        />
+        <button class="btn btn-primary" id="btn-add-keyword">添加</button>
+      </div>
+      <!-- 搜索 + 排序工具栏 -->
+      <div class="panel-toolbar" style="margin-top: 10px">
+        <div class="toolbar-field" style="flex: 1; min-width: 200px">
+          <label for="keyword-search">搜索 / 筛选</label>
+          <input id="keyword-search" class="form-input" type="text" placeholder="输入关键词搜索…" />
+        </div>
+        <div class="toolbar-field">
+          <label for="keyword-sort">排序</label>
+          <select id="keyword-sort" class="form-select" style="min-width: 120px">
+            <option value="default">默认（ID 升序）</option>
+            <option value="kw-asc">关键词 A → Z</option>
+            <option value="kw-desc">关键词 Z → A</option>
+            <option value="type">类型（正则优先）</option>
+          </select>
+        </div>
+        <div style="display: flex; gap: 6px; align-items: flex-end">
+          <button class="btn btn-sm" id="btn-keyword-refresh">🔄 刷新</button>
+          <button class="btn btn-sm btn-danger" id="btn-keyword-batch-delete">批量删除</button>
+          <button class="btn btn-sm" id="btn-keyword-batch-export">导出 JSON</button>
+        </div>
+      </div>
+      <div class="keyword-count" id="keyword-count">当前关键词：0 条</div>
+      <div class="table-wrap" id="keyword-table-wrap" style="display: none">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:40px"><input type="checkbox" id="keyword-select-all" title="全选/取消全选" /></th>
+              <th>关键词</th>
+              <th>类型</th>
+              <th style="width:60px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="keyword-tbody"></tbody>
+        </table>
+      </div>
+      <div id="keyword-empty" class="empty" style="display: none">暂无关键词</div>
+      <!-- 关键词分页 -->
+      <div id="keyword-pagination" class="pagination" style="display: none">
+        <button class="btn btn-sm" id="btn-kw-prev">上一页</button>
+        <span class="page-info" id="kw-page-indicator"></span>
+        <button class="btn btn-sm" id="btn-kw-next">下一页</button>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         Tab 3：配置
+         ============================================================ -->
+    <section class="panel hidden" id="panel-config">
+      <div id="config-loading" class="loading">加载配置中...</div>
+      <div id="config-form" style="display: none">
+        <!-- 功能开关 -->
+        <div class="config-section">
+          <div class="config-section-title">功能开关</div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="enabled" />
+              <span class="slider"></span>
+            </label>
+            <span class="toggle-label">插件总开关（enabled）</span>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="audit_group_only" />
+              <span class="slider"></span>
+            </label>
+            <span class="toggle-label">仅群聊生效，私聊不审查（audit_group_only）</span>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="admin_exempt" />
+              <span class="slider"></span>
+            </label>
+            <span class="toggle-label">管理员消息豁免（admin_exempt）</span>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="keyword_block_enabled" />
+              <span class="slider"></span>
+            </label>
+            <span class="toggle-label">关键词初筛开关（keyword_block_enabled）</span>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="llm_judge_enabled" />
+              <span class="slider"></span>
+            </label>
+            <span class="toggle-label">LLM 兜底判定开关（llm_judge_enabled）</span>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="block_notify_user" />
+              <span class="slider"></span>
+            </label>
+            <span class="toggle-label">阻断时给用户提示（block_notify_user）</span>
+          </div>
+        </div>
+
+        <!-- 上下文与阈值 -->
+        <div class="config-section">
+          <div class="config-section-title">上下文与阈值</div>
+          <div class="inline-inputs">
+            <div class="form-group">
+              <label class="form-label" for="cfg-recent_chat_n"
+                >会话 LLM 历史条数 n</label
+              >
+              <input
+                id="cfg-recent_chat_n"
+                class="form-input"
+                type="number"
+                min="0"
+                max="100"
+                data-cfg="recent_chat_n"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-recent_group_m"
+                >群聊原始消息条数 m</label
+              >
+              <input
+                id="cfg-recent_group_m"
+                class="form-input"
+                type="number"
+                min="0"
+                max="100"
+                data-cfg="recent_group_m"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-llm_judge_timeout"
+                >判定 LLM 超时秒数</label
+              >
+              <input
+                id="cfg-llm_judge_timeout"
+                class="form-input"
+                type="number"
+                min="1"
+                max="300"
+                data-cfg="llm_judge_timeout"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-group_buffer_capacity"
+                >群聊缓冲容量上限</label
+              >
+              <input
+                id="cfg-group_buffer_capacity"
+                class="form-input"
+                type="number"
+                min="10"
+                max="1000"
+                data-cfg="group_buffer_capacity"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-record_retention_days"
+                >违规记录保留天数（0=永久）</label
+              >
+              <input
+                id="cfg-record_retention_days"
+                class="form-input"
+                type="number"
+                min="0"
+                max="36500"
+                data-cfg="record_retention_days"
+              />
+            </div>
+          </div>
+        </div>
+
+        <!-- LLM 判定相关 -->
+        <div class="config-section">
+          <div class="config-section-title">LLM 判定</div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-llm_provider_id"
+              >专用审查 provider id（留空则回退会话当前 provider）</label
+            >
+            <input
+              id="cfg-llm_provider_id"
+              class="form-input"
+              type="text"
+              data-cfg="llm_provider_id"
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-llm_judge_system_prompt"
+              >判定用 system prompt</label
+            >
+            <div class="form-hint">要求模型仅返回 JSON 结果。</div>
+            <textarea
+              id="cfg-llm_judge_system_prompt"
+              class="form-textarea lg"
+              data-cfg="llm_judge_system_prompt"
+            ></textarea>
+          </div>
+        </div>
+
+        <!-- 阻断提示与白名单 -->
+        <div class="config-section">
+          <div class="config-section-title">阻断提示与白名单</div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-block_notify_text">阻断提示文案</label>
+            <textarea
+              id="cfg-block_notify_text"
+              class="form-textarea"
+              data-cfg="block_notify_text"
+            ></textarea>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-whitelist_users"
+              >用户 ID 白名单（每行一个，豁免审查）</label
+            >
+            <div class="form-hint">保存时按行拆分为数组，空行自动忽略。</div>
+            <textarea
+              id="cfg-whitelist_users"
+              class="form-textarea"
+              data-cfg="whitelist_users"
+            ></textarea>
+          </div>
+        </div>
+
+        <!-- 保存按钮 -->
+        <div class="form-group">
+          <button class="btn btn-primary" id="btn-save-config">保存配置</button>
+          <span id="save-status" style="margin-left: 10px; font-size: 13px; color: var(--text-2)"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================
+         Tab 4：关键词导入
+         ============================================================ -->
+    <section class="panel hidden" id="panel-import">
+      <div class="form-hint" style="margin-bottom: 10px">
+        将 .txt 词库文件放入 wordlists/ 目录（每行一个关键词，# 开头为注释行），然后在此页面勾选并导入。
+      </div>
+
+      <!-- 文件列表区 -->
+      <div class="panel-toolbar">
+        <button class="btn" id="btn-refresh-files">🔄 刷新文件列表</button>
+      </div>
+      <div id="import-files-area">
+        <div class="empty" id="import-files-empty">暂无词库文件，请将 .txt 文件放入 wordlists/ 目录。</div>
+        <div id="import-files-table-wrap" style="display: none">
+          <table class="data-table import-file-table">
+            <thead>
+              <tr>
+                <th style="width:40px"></th>
+                <th>文件名</th>
+                <th>大小</th>
+                <th>有效行数</th>
+              </tr>
+            </thead>
+            <tbody id="import-files-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 操作按钮行 -->
+      <div class="panel-toolbar" id="import-actions-bar" style="display: none; margin-top: 10px">
+        <button class="btn btn-primary" id="btn-preview-import" disabled>预览选中文件</button>
+      </div>
+
+      <!-- 预览结果区 -->
+      <div id="import-preview-area" style="display: none; margin-top: 12px">
+        <div class="import-summary" id="import-summary"></div>
+        <div class="panel-toolbar" style="margin-top: 8px">
+          <div class="toolbar-field">
+            <label for="import-status-filter">状态筛选</label>
+            <select id="import-status-filter" class="form-select" style="min-width: 120px">
+              <option value="all">全部</option>
+              <option value="new">新词</option>
+              <option value="exists">已存在</option>
+              <option value="conflict">冲突</option>
+            </select>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: flex-end">
+            <button class="btn btn-sm" id="btn-conflict-skip-all">全部跳过</button>
+            <button class="btn btn-sm" id="btn-conflict-overwrite-all">全部覆盖</button>
+          </div>
+        </div>
+        <div class="preview-table-wrap" style="margin-top: 8px" id="import-preview-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:40px"><input type="checkbox" id="preview-select-all" title="全选/取消全选" /></th>
+                <th>关键词</th>
+                <th>来源文件</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="import-preview-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- 导入按钮 -->
+        <div class="panel-toolbar" style="margin-top: 12px" id="import-execute-bar">
+          <button class="btn btn-primary" id="btn-execute-import">执行导入</button>
+        </div>
+
+        <!-- 导入结果 -->
+        <div id="import-result-area" style="display: none; margin-top: 12px"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Toast 容器 -->
+  <div id="toast" class="toast" style="display: none"></div>
+
+  <script>
+    /* ============================================================
+     * LLM Guard 前端逻辑
+     * - 通过 window.AstrBotPluginPage bridge 与后端通信
+     * - bridge.apiGet/apiPost 返回后端 {code,data,msg} 中的 data 字段
+     * - 四 Tab：违规记录 / 关键词管理 / 配置 / 关键词导入
+     * ============================================================ */
+    (function () {
+      "use strict";
+
+      // ── DOM 辅助 ──
+      const $ = (sel) => document.querySelector(sel);
+      const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+      // bridge 引用（DOMContentLoaded 后由 window.AstrBotPluginPage 注入）
+      /** @type {any} */
+      let bridge = null;
+
+      // ── 状态 ──
+      const recordsState = {
+        page: 1,
+        pageSize: 20,
+        total: 0,
+        groups: [], // [{group_id, count}]
+        loading: false,
+      };
+      const statusLabels = {
+        pending: "待处理",
+        handled: "已处理",
+        false_positive: "误报",
+        confirmed: "确认违规",
+      };
+
+      // ── Toast 提示（不阻塞） ──
+      let toastTimer = null;
+      function showToast(message, type = "info") {
+        const el = $("#toast");
+        el.textContent = message;
+        el.className = "toast toast-" + type;
+        el.style.display = "block";
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          el.style.display = "none";
+        }, 2600);
+      }
+
+      // ── 时间格式化：毫秒时间戳 → YYYY-MM-DD HH:mm ──
+      function formatTime(ts) {
+        if (!ts) return "-";
+        const d = new Date(ts);
+        if (isNaN(d.getTime())) return "-";
+        const p = (n) => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(
+          d.getHours()
+        )}:${p(d.getMinutes())}`;
+      }
+
+      // 完整可读时间（详情用）
+      function formatTimeFull(ts) {
+        if (!ts) return "-";
+        return new Date(ts).toLocaleString("zh-CN", { hour12: false });
+      }
+
+      // datetime-local 值 → 毫秒时间戳（空则返回 null）
+      function datetimeLocalToMs(val) {
+        if (!val) return null;
+        const t = new Date(val).getTime();
+        return isNaN(t) ? null : t;
+      }
+
+      // 转义 HTML，防止注入
+      function escapeHtml(str) {
+        if (str === null || str === undefined) return "";
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      // ── 沙箱兼容确认框：AstrBot 插件页面在 sandboxed iframe 内，原生 confirm() 被禁用 ──
+      var _confirmPending = null;
+      function customConfirm(message) {
+        return new Promise(function (resolve) {
+          if (_confirmPending) {
+            _confirmPending.resolve(false);
+            var old = document.getElementById("custom-confirm-overlay");
+            if (old) old.remove();
+          }
+          var overlay = document.createElement("div");
+          overlay.id = "custom-confirm-overlay";
+          overlay.style.cssText =
+            "position:fixed;inset:0;background:rgba(0,0,0,0.45);z-index:9999;" +
+            "display:flex;align-items:center;justify-content:center";
+          var box = document.createElement("div");
+          box.style.cssText =
+            "background:var(--surface, #fff);color:var(--text, #1a1a2e);border-radius:8px;" +
+            "padding:20px 24px;max-width:420px;box-shadow:0 4px 24px rgba(0,0,0,0.25);" +
+            "font-size:14px;line-height:1.6";
+          box.innerHTML =
+            "<div style='margin-bottom:16px'>" + escapeHtml(message) + "</div>" +
+            "<div style='text-align:right;display:flex;gap:8px;justify-content:flex-end'>" +
+            "<button class='btn btn-sm' id='custom-confirm-cancel'>取消</button>" +
+            "<button class='btn btn-sm btn-primary' id='custom-confirm-ok'>确认</button>" +
+            "</div>";
+          overlay.appendChild(box);
+          document.body.appendChild(overlay);
+
+          function cleanup(result) {
+            if (_confirmPending && _confirmPending.overlay === overlay) _confirmPending = null;
+            if (overlay.parentNode) overlay.remove();
+            resolve(result);
+          }
+          _confirmPending = { resolve: resolve, message: message, overlay: overlay, box: box };
+          box.querySelector("#custom-confirm-ok").addEventListener("click", function () { cleanup(true); });
+          box.querySelector("#custom-confirm-cancel").addEventListener("click", function () { cleanup(false); });
+          overlay.addEventListener("click", function (ev) { if (ev.target === overlay) cleanup(false); });
+        });
+      }
+
+      // ── Tab 切换 ──
+      $$(".tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $$(".tab").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          const name = btn.dataset.tab;
+          $("#panel-records").classList.toggle("hidden", name !== "records");
+          $("#panel-keywords").classList.toggle("hidden", name !== "keywords");
+          $("#panel-config").classList.toggle("hidden", name !== "config");
+          $("#panel-import").classList.toggle("hidden", name !== "import");
+          // 懒加载
+          if (name === "keywords" && !kwState.loaded) loadKeywords();
+          if (name === "config" && !configState.loaded) loadConfig();
+          if (name === "import" && !importState.importedOnce) loadImportFiles();
+        });
+      });
+
+      /* ============================================================
+       * Tab 1：违规记录
+       * ============================================================ */
+      const configState = { loaded: false };
+      const importState = {
+        importedOnce: false,
+        files: [],           // [{name, size, line_count}]
+        previewEntries: [],  // [{word, source_file, status, existing_id?, existing_is_regex?}]
+        previewLoaded: false,
+        importDone: false,
+      };
+
+      // 加载群统计（填充群下拉 + 顶部计数）
+      async function loadStats() {
+        try {
+          const data = await bridge.apiGet("records/stats");
+          // data: {groups:[{group_id,count}], recent_24h:n}
+          const groups = (data && data.groups) || [];
+          recordsState.groups = groups;
+          // 顶部 24h 计数
+          $("#stat-24h").textContent = "近 24h：" + (data.recent_24h ?? 0);
+          // 顶部总计数：另发一个 page_size=1 的查询取真实 total（含私聊）
+          // group_stats 仅统计有 group_id 的记录，会漏掉私聊，故这里用列表接口取真值。
+          try {
+            const probe = await bridge.apiGet("records", { page: 1, page_size: 1 });
+            const realTotal = (probe && probe.total) || 0;
+            $("#stat-total").textContent = "总计：" + realTotal;
+          } catch (_e) {
+            // 回退：仅统计群记录
+            const totalFromGroups = groups.reduce((s, g) => s + (g.count || 0), 0);
+            $("#stat-total").textContent = "总计：" + totalFromGroups;
+          }
+          // 填充群下拉
+          const sel = $("#filter-group");
+          const cur = sel.value;
+          sel.innerHTML = '<option value="">全部群</option>';
+          groups.forEach((g) => {
+            const opt = document.createElement("option");
+            opt.value = g.group_id;
+            opt.textContent = `${g.group_id} (${g.count})`;
+            sel.appendChild(opt);
+          });
+          sel.value = cur;
+        } catch (e) {
+          showToast("加载统计失败：" + (e.message || e), "error");
+        }
+      }
+
+      // 收集筛选条件
+      function collectFilters() {
+        const ps = $("#filter-pagesize");
+        recordsState.pageSize = parseInt(ps.value, 10) || 20;
+        return {
+          page: recordsState.page,
+          page_size: recordsState.pageSize,
+          group_id: $("#filter-group").value || "",
+          status: $("#filter-status").value || "",
+          reason_type: $("#filter-reason").value || "",
+          start: datetimeLocalToMs($("#filter-start").value),
+          end: datetimeLocalToMs($("#filter-end").value),
+        };
+      }
+
+      // 过滤空值
+      function stripEmpty(obj) {
+        const out = {};
+        for (const k in obj) {
+          if (obj[k] !== null && obj[k] !== undefined && obj[k] !== "") {
+            out[k] = obj[k];
+          }
+        }
+        return out;
+      }
+
+      // 加载违规记录列表
+      async function loadRecords() {
+        recordsState.loading = true;
+        $("#records-loading").style.display = "block";
+        $("#records-empty").style.display = "none";
+        $("#records-table-wrap").style.display = "none";
+        $("#records-pagination").style.display = "none";
+        const tbody = $("#records-tbody");
+        tbody.innerHTML = "";
+        try {
+          const params = stripEmpty(collectFilters());
+          const data = await bridge.apiGet("records", params);
+          // data: {rows:[...], total:n}
+          const rows = (data && data.rows) || [];
+          const total = (data && data.total) || 0;
+          recordsState.total = total;
+          $("#records-loading").style.display = "none";
+          if (!rows.length) {
+            $("#records-empty").style.display = "block";
+            return;
+          }
+          renderRecords(rows);
+          renderPagination();
+          $("#records-table-wrap").style.display = "block";
+          $("#records-pagination").style.display = "flex";
+        } catch (e) {
+          $("#records-loading").style.display = "none";
+          $("#records-empty").textContent = "加载失败：" + (e.message || e);
+          $("#records-empty").style.display = "block";
+        } finally {
+          recordsState.loading = false;
+        }
+      }
+
+      // 渲染记录表格
+      function renderRecords(rows) {
+        const tbody = $("#records-tbody");
+        tbody.innerHTML = "";
+        rows.forEach((row) => {
+          // 数据行
+          const tr = document.createElement("tr");
+          tr.className = "row-data";
+          tr.dataset.rid = row.id;
+
+          // 原因显示：keyword 显示命中词，llm 显示理由
+          let reasonHtml;
+          let typeBadge;
+          if (row.reason_type === "keyword") {
+            typeBadge = '<span class="badge badge-type-keyword">关键词</span>';
+            reasonHtml =
+              typeBadge + " " + escapeHtml(row.matched_keyword || "(未记录命中词)");
+          } else if (row.reason_type === "llm") {
+            typeBadge = '<span class="badge badge-type-llm">LLM</span>';
+            reasonHtml =
+              typeBadge + " " + escapeHtml(row.llm_reason || "(无理由)");
+          } else {
+            reasonHtml = escapeHtml(row.reason_type || "-");
+          }
+
+          tr.innerHTML =
+            "<td class='cell-time'>" + escapeHtml(formatTime(row.created_at)) + "</td>" +
+            "<td>" + escapeHtml(row.platform || "-") + "</td>" +
+            "<td>" + escapeHtml(row.group_id || "(私聊)") + "</td>" +
+            "<td>" + escapeHtml(row.sender_name || row.sender_id || "-") +
+            (row.sender_id ? "<div style='font-size:11px;color:var(--text-2)'>" + escapeHtml(row.sender_id) + "</div>" : "") +
+            "</td>" +
+            "<td class='cell-reason' title='" + escapeHtml(row.matched_keyword || row.llm_reason || "") + "'>" + reasonHtml + "</td>" +
+            "<td>" + statusBadge(row.status) + "</td>" +
+            "<td class='cell-actions'>" +
+            "<button class='btn btn-sm' data-act='detail'>详情</button>" +
+            "<span class='op-sep'>|</span>" +
+            "<button class='btn btn-sm btn-danger' data-act='delete'>删除</button>" +
+            "</td>";
+
+          // 点击数据行 → 切换详情
+          tr.addEventListener("click", (ev) => {
+            // 不在操作按钮上触发
+            if (ev.target.closest("[data-act]")) return;
+            toggleDetail(row, tr);
+          });
+
+          // 操作按钮
+          tr.querySelector('[data-act="detail"]').addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            toggleDetail(row, tr);
+          });
+          tr.querySelector('[data-act="delete"]').addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            deleteRecord(row);
+          });
+
+          tbody.appendChild(tr);
+        });
+      }
+
+      // 状态徽章
+      function statusBadge(status) {
+        const label = statusLabels[status] || status || "-";
+        const cls = "badge-" + (status || "pending");
+        return "<span class='badge " + cls + "'>" + escapeHtml(label) + "</span>";
+      }
+
+      // 切换详情展开
+      function toggleDetail(row, tr) {
+        const existing = tr.nextElementSibling;
+        if (existing && existing.classList.contains("row-detail")) {
+          existing.remove();
+          return;
+        }
+        const detailTr = document.createElement("tr");
+        detailTr.className = "row-detail";
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.innerHTML = renderDetailBox(row);
+        detailTr.appendChild(td);
+        tr.parentNode.insertBefore(detailTr, tr.nextSibling);
+        // 绑定状态保存按钮
+        const saveBtn = detailTr.querySelector('[data-act="save-status"]');
+        if (saveBtn) {
+          saveBtn.addEventListener("click", () => saveStatus(row.id, detailTr));
+        }
+      }
+
+      // 详情块 HTML
+      function renderDetailBox(row) {
+        const detailItems = [
+          ["记录 ID", row.id],
+          ["创建时间", formatTimeFull(row.created_at)],
+          ["平台", row.platform],
+          ["会话来源", row.unified_msg_origin],
+          ["session_id", row.session_id],
+          ["群 ID", row.group_id || "(私聊)"],
+          ["发送者 ID", row.sender_id],
+          ["发送者昵称", row.sender_name],
+        ];
+        let gridHtml = "";
+        detailItems.forEach(([label, val]) => {
+          gridHtml +=
+            "<div class='dl-label'>" + escapeHtml(label) + "</div>" +
+            "<div class='dl-value'>" + escapeHtml(val === null || val === undefined ? "-" : val) + "</div>";
+        });
+
+        // 原因详情
+        let reasonDetail = "";
+        if (row.reason_type === "keyword") {
+          reasonDetail =
+            "<div class='detail-section-title'>命中关键词</div>" +
+            "<div class='detail-raw'>" + escapeHtml(row.matched_keyword || "(空)") + "</div>";
+        } else if (row.reason_type === "llm") {
+          reasonDetail =
+            "<div class='detail-section-title'>LLM 判定理由</div>" +
+            "<div class='detail-raw'>" + escapeHtml(row.llm_reason || "(空)") + "</div>";
+        }
+
+        return (
+          "<div class='detail-box'>" +
+          "<div class='detail-grid'>" + gridHtml + "</div>" +
+          "<div class='detail-section-title'>原文 raw_text</div>" +
+          "<div class='detail-raw'>" + escapeHtml(row.raw_text || "(空)") + "</div>" +
+          reasonDetail +
+          "<div class='detail-section-title'>当前备注</div>" +
+          "<div class='detail-raw'>" + escapeHtml(row.note || "(无)") + "</div>" +
+          "<div class='status-edit-row'>" +
+          "<div class='toolbar-field'>" +
+          "<label>改状态</label>" +
+          "<select class='form-select' data-detail='status'>" +
+          "<option value='pending'" + (row.status === "pending" ? " selected" : "") + ">待处理 pending</option>" +
+          "<option value='handled'" + (row.status === "handled" ? " selected" : "") + ">已处理 handled</option>" +
+          "<option value='false_positive'" + (row.status === "false_positive" ? " selected" : "") + ">误报 false_positive</option>" +
+          "<option value='confirmed'" + (row.status === "confirmed" ? " selected" : "") + ">确认违规 confirmed</option>" +
+          "</select>" +
+          "</div>" +
+          "<div class='toolbar-field' style='flex:1;min-width:240px'>" +
+          "<label>备注（留空则不修改备注）</label>" +
+          "<textarea class='form-textarea' data-detail='note' data-original='" + escapeHtml(row.note || "") + "' placeholder='输入新备注...' style='min-height:40px'>" + escapeHtml(row.note || "") + "</textarea>" +
+          "</div>" +
+          "<button class='btn btn-primary' data-act='save-status'>保存状态</button>" +
+          "</div>" +
+          "</div>"
+        );
+      }
+
+      // 保存状态
+      // 约定：始终发送状态；备注仅当用户修改过文本框时才发送（保留原值），
+      //       用 data-original 跟踪初始值，避免误清空。
+      async function saveStatus(rid, detailTr) {
+        const statusSel = detailTr.querySelector('[data-detail="status"]');
+        const noteTa = detailTr.querySelector('[data-detail="note"]');
+        const status = statusSel.value;
+        const noteVal = noteTa.value;
+        const original = noteTa.dataset.original || "";
+        const body = { rid: rid, status: status };
+        // 仅当备注被改动时发送 note，否则不发（后端 note=None 保留原值）
+        if (noteVal !== original) {
+          body.note = noteVal;
+        }
+        try {
+          await bridge.apiPost("record_status", body);
+          showToast("状态已更新", "success");
+          // 更新本地 origin 避免重复提交
+          noteTa.dataset.original = noteVal;
+          // 刷新列表以反映新状态/备注
+          loadRecords();
+        } catch (e) {
+          showToast("更新失败：" + (e.message || e), "error");
+        }
+      }
+
+      // 删除记录
+      async function deleteRecord(row) {
+        if (!(await customConfirm("确认删除该违规记录？(ID:" + row.id + ") 此操作不可恢复。"))) {
+          return;
+        }
+        try {
+          await bridge.apiPost("record_delete", { rid: row.id });
+          showToast("已删除", "success");
+          // 刷新
+          loadStats();
+          loadRecords();
+        } catch (e) {
+          showToast("删除失败：" + (e.message || e), "error");
+        }
+      }
+
+      // 分页渲染
+      function renderPagination() {
+        const total = recordsState.total;
+        const ps = recordsState.pageSize;
+        const totalPages = Math.max(1, Math.ceil(total / ps));
+        if (recordsState.page > totalPages) recordsState.page = totalPages;
+        $("#page-indicator").textContent =
+          "第 " + recordsState.page + " / " + totalPages + " 页（共 " + total + " 条）";
+        $("#btn-prev").disabled = recordsState.page <= 1;
+        $("#btn-next").disabled = recordsState.page >= totalPages;
+      }
+
+      // 按钮事件：查询 / 重置 / 翻页
+      $("#btn-search").addEventListener("click", () => {
+        recordsState.page = 1;
+        loadStats();
+        loadRecords();
+      });
+      $("#btn-reset-filter").addEventListener("click", () => {
+        $("#filter-group").value = "";
+        $("#filter-status").value = "";
+        $("#filter-reason").value = "";
+        $("#filter-start").value = "";
+        $("#filter-end").value = "";
+        $("#filter-pagesize").value = "20";
+        recordsState.page = 1;
+        loadRecords();
+      });
+      $("#btn-prev").addEventListener("click", () => {
+        if (recordsState.page > 1) {
+          recordsState.page--;
+          loadRecords();
+        }
+      });
+      $("#btn-next").addEventListener("click", () => {
+        const totalPages = Math.max(
+          1,
+          Math.ceil(recordsState.total / recordsState.pageSize)
+        );
+        if (recordsState.page < totalPages) {
+          recordsState.page++;
+          loadRecords();
+        }
+      });
+
+      /* ============================================================
+       * Tab 2：关键词管理
+       * ============================================================ */
+      var kwState = { allRows: [], loaded: false, page: 1, pageSize: 20 };
+
+      async function loadKeywords() {
+        try {
+          var data = await bridge.apiGet("keywords");
+          kwState.allRows = (data && data.rows) || [];
+          renderKeywordTable();
+          kwState.loaded = true;
+        } catch (e) {
+          showToast("加载关键词失败：" + (e.message || e), "error");
+        }
+      }
+
+      function filterAndSortKeywords() {
+        var rows = kwState.allRows.slice();
+        var q = ($("#keyword-search").value || "").trim().toLowerCase();
+        if (q) {
+          rows = rows.filter(function (r) { return r.keyword.toLowerCase().indexOf(q) !== -1; });
+        }
+        var sort = $("#keyword-sort").value;
+        if (sort === "kw-asc") {
+          rows.sort(function (a, b) { return a.keyword.localeCompare(b.keyword, "zh-Hans-CN", { sensitivity: "base" }); });
+        } else if (sort === "kw-desc") {
+          rows.sort(function (a, b) { return b.keyword.localeCompare(a.keyword, "zh-Hans-CN", { sensitivity: "base" }); });
+        } else if (sort === "type") {
+          rows.sort(function (a, b) { return (b.is_regex ? 1 : 0) - (a.is_regex ? 1 : 0) || a.keyword.localeCompare(b.keyword, "zh-Hans-CN", { sensitivity: "base" }); });
+        }
+        return rows;
+      }
+
+      function _kwCbs() { return document.querySelectorAll(".keyword-row-cb"); }
+
+      function updateKwSelectAll() {
+        var cbs = _kwCbs();
+        var sel = $("#keyword-select-all");
+        if (!cbs.length) { sel.checked = false; sel.indeterminate = false; return; }
+        var checked = 0;
+        cbs.forEach(function (cb) { if (cb.checked) checked++; });
+        if (checked === 0) { sel.checked = false; sel.indeterminate = false; }
+        else if (checked === cbs.length) { sel.checked = true; sel.indeterminate = false; }
+        else { sel.checked = false; sel.indeterminate = true; }
+      }
+
+      function renderKeywordTable() {
+        var empty = $("#keyword-empty");
+        var wrap = $("#keyword-table-wrap");
+        var pagination = $("#keyword-pagination");
+        var tbody = $("#keyword-tbody");
+        tbody.innerHTML = "";
+
+        var result = filterAndSortKeywords();
+        var total = result.length;
+        var ps = kwState.pageSize;
+        var totalPages = Math.max(1, Math.ceil(total / ps));
+        if (kwState.page > totalPages) kwState.page = totalPages;
+        var start = (kwState.page - 1) * ps;
+        var pageRows = result.slice(start, start + ps);
+
+        $("#keyword-count").textContent = "当前显示 " + (pageRows.length ? start + 1 : 0) + "–" + (start + pageRows.length) + " 条，共 " + total + " 条（总计 " + kwState.allRows.length + " 条）";
+
+        if (!total) {
+          empty.style.display = "block";
+          wrap.style.display = "none";
+          pagination.style.display = "none";
+          return;
+        }
+        empty.style.display = "none";
+        wrap.style.display = "block";
+        pagination.style.display = "flex";
+
+        // 页码指示器
+        $("#kw-page-indicator").textContent = "第 " + kwState.page + " / " + totalPages + " 页";
+        $("#btn-kw-prev").disabled = kwState.page <= 1;
+        $("#btn-kw-next").disabled = kwState.page >= totalPages;
+
+        pageRows.forEach(function (kw) {
+          var tr = document.createElement("tr");
+
+          var tdCb = document.createElement("td");
+          var cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "keyword-row-cb";
+          cb.dataset.id = String(kw.id);
+          tdCb.appendChild(cb);
+
+          var tdKw = document.createElement("td");
+          tdKw.textContent = kw.keyword;
+          tdKw.title = kw.keyword;
+          tdKw.style.cssText = "max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+
+          var tdType = document.createElement("td");
+          if (kw.is_regex) {
+            tdType.innerHTML = "<span class='badge badge-regex'>正则</span>";
+          } else {
+            tdType.innerHTML = "<span class='badge badge-exists'>子串</span>";
+          }
+
+          var tdAct = document.createElement("td");
+          var delBtn = document.createElement("button");
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.textContent = "删除";
+          delBtn.addEventListener("click", (function (kwRef) { return function (ev) {
+            ev.stopPropagation();
+            removeKeyword(kwRef.keyword);
+          };})(kw));
+          tdAct.appendChild(delBtn);
+
+          tr.appendChild(tdCb);
+          tr.appendChild(tdKw);
+          tr.appendChild(tdType);
+          tr.appendChild(tdAct);
+          tbody.appendChild(tr);
+
+          cb.addEventListener("change", updateKwSelectAll);
+        });
+
+        updateKwSelectAll();
+      }
+
+      async function batchDeleteKeywords() {
+        var cbs = _kwCbs();
+        var selectedKeywords = [];
+        cbs.forEach(function (cb) { if (cb.checked) selectedKeywords.push(parseInt(cb.dataset.id, 10)); });
+        if (!selectedKeywords.length) { showToast("请先勾选要删除的关键词", "info"); return; }
+        var kwTexts = kwState.allRows.filter(function (r) { return selectedKeywords.indexOf(r.id) !== -1; })
+          .map(function (r) { return r.keyword; });
+        if (!(await customConfirm("确认删除勾选的 " + kwTexts.length + " 个关键词？此操作不可恢复。"))) return;
+        var ok = 0, fail = 0;
+        for (var i = 0; i < kwTexts.length; i++) {
+          try {
+            await bridge.apiPost("keyword_del", { keyword: kwTexts[i] });
+            ok++;
+          } catch (_e) { fail++; }
+        }
+        showToast("已删除 " + ok + " 个" + (fail > 0 ? "，失败 " + fail + " 个" : ""), fail > 0 ? "error" : "success");
+        loadKeywords();
+      }
+
+      function exportKeywords() {
+        var result = filterAndSortKeywords();
+        if (!result.length) { showToast("没有可导出的关键词", "info"); return; }
+        var json = JSON.stringify(result.map(function (r) { return { keyword: r.keyword, is_regex: r.is_regex }; }), null, 2);
+        var blob = new Blob([json], { type: "application/json" });
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "llm_guard_keywords_" + new Date().toISOString().slice(0, 10) + ".json";
+        a.click();
+        URL.revokeObjectURL(a.href);
+        showToast("已导出 " + result.length + " 个关键词", "success");
+      }
+
+      async function addKeyword() {
+        var input = $("#keyword-input");
+        var raw = input.value.trim();
+        if (!raw) { showToast("请输入关键词", "error"); return; }
+        try {
+          var data = await bridge.apiPost("keyword_add", { raw: raw });
+          if (data && data.added === false) {
+            showToast("关键词已存在：" + (data.keyword || raw), "info");
+          } else {
+            showToast("已添加：" + (data.keyword || raw), "success");
+          }
+          input.value = "";
+          loadKeywords();
+        } catch (e) {
+          showToast("添加失败：" + (e.message || e), "error");
+        }
+      }
+
+      async function removeKeyword(keyword) {
+        if (!(await customConfirm("确认删除关键词「" + keyword + "」？"))) return;
+        try {
+          await bridge.apiPost("keyword_del", { keyword: keyword });
+          showToast("已删除", "success");
+          loadKeywords();
+        } catch (e) {
+          showToast("删除失败：" + (e.message || e), "error");
+        }
+      }
+
+      $("#btn-add-keyword").addEventListener("click", addKeyword);
+      $("#keyword-input").addEventListener("keydown", function (ev) { if (ev.key === "Enter") addKeyword(); });
+      $("#keyword-search").addEventListener("input", function () { kwState.page = 1; renderKeywordTable(); });
+      $("#keyword-sort").addEventListener("change", function () { kwState.page = 1; renderKeywordTable(); });
+      $("#keyword-select-all").addEventListener("change", function (ev) {
+        _kwCbs().forEach(function (cb) { cb.checked = ev.target.checked; });
+      });
+      $("#btn-keyword-batch-delete").addEventListener("click", batchDeleteKeywords);
+      $("#btn-keyword-batch-export").addEventListener("click", exportKeywords);
+      $("#btn-keyword-refresh").addEventListener("click", function () { loadKeywords(); });
+      $("#btn-kw-prev").addEventListener("click", function () {
+        if (kwState.page > 1) { kwState.page--; renderKeywordTable(); }
+      });
+      $("#btn-kw-next").addEventListener("click", function () {
+        var totalPages = Math.max(1, Math.ceil(filterAndSortKeywords().length / kwState.pageSize));
+        if (kwState.page < totalPages) { kwState.page++; renderKeywordTable(); }
+      });
+
+      /* ============================================================
+       * Tab 3：配置
+       * ============================================================ */
+      async function loadConfig() {
+        try {
+          $("#config-loading").style.display = "block";
+          $("#config-form").style.display = "none";
+          const data = await bridge.apiGet("config");
+          // data: {15 keys}
+          renderConfig(data || {});
+          $("#config-loading").style.display = "none";
+          $("#config-form").style.display = "block";
+          configState.loaded = true;
+        } catch (e) {
+          $("#config-loading").textContent = "加载配置失败：" + (e.message || e);
+        }
+      }
+
+      function renderConfig(cfg) {
+        // bool 开关
+        $$('input[type="checkbox"][data-cfg]').forEach((el) => {
+          const key = el.dataset.cfg;
+          el.checked = !!cfg[key];
+        });
+        // int 输入
+        $$('input[type="number"][data-cfg]').forEach((el) => {
+          const key = el.dataset.cfg;
+          el.value = cfg[key] !== undefined && cfg[key] !== null ? cfg[key] : "";
+        });
+        // text 输入
+        $$('input[type="text"][data-cfg]').forEach((el) => {
+          const key = el.dataset.cfg;
+          el.value = cfg[key] || "";
+        });
+        // textarea
+        $$('textarea[data-cfg]').forEach((el) => {
+          const key = el.dataset.cfg;
+          if (key === "whitelist_users") {
+            // list[str] → 每行一个
+            const arr = Array.isArray(cfg[key]) ? cfg[key] : [];
+            el.value = arr.join("\n");
+          } else {
+            el.value = cfg[key] || "";
+          }
+        });
+      }
+
+      // 收集表单 → 配置对象
+      function collectConfig() {
+        const out = {};
+        // bool
+        $$('input[type="checkbox"][data-cfg]').forEach((el) => {
+          out[el.dataset.cfg] = el.checked;
+        });
+        // int
+        $$('input[type="number"][data-cfg]').forEach((el) => {
+          const key = el.dataset.cfg;
+          const v = el.value.trim();
+          out[key] = v === "" ? 0 : parseInt(v, 10);
+        });
+        // text
+        $$('input[type="text"][data-cfg]').forEach((el) => {
+          out[el.dataset.cfg] = el.value;
+        });
+        // textarea
+        $$('textarea[data-cfg]').forEach((el) => {
+          const key = el.dataset.cfg;
+          if (key === "whitelist_users") {
+            // 按行 split 去空行
+            out[key] = el.value
+              .split("\n")
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0);
+          } else {
+            out[key] = el.value;
+          }
+        });
+        return out;
+      }
+
+      async function saveConfig() {
+        const btn = $("#btn-save-config");
+        const statusEl = $("#save-status");
+        btn.disabled = true;
+        statusEl.textContent = "保存中...";
+        try {
+          const body = collectConfig();
+          const data = await bridge.apiPost("config", body);
+          // data: {updated_keys:[...]}
+          const n = data && data.updated_keys ? data.updated_keys.length : 0;
+          statusEl.textContent = "";
+          showToast("配置已保存（更新 " + n + " 项）", "success");
+          // 重新拉取落盘值刷新表单
+          await loadConfig();
+        } catch (e) {
+          statusEl.textContent = "";
+          showToast("保存失败：" + (e.message || e), "error");
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      $("#btn-save-config").addEventListener("click", saveConfig);
+
+      /* ============================================================
+       * Tab 4：关键词导入
+       * ============================================================ */
+      function formatFileSize(bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+        return (bytes / 1048576).toFixed(1) + " MB";
+      }
+
+      async function loadImportFiles() {
+        importState.importedOnce = true;
+        importState.files = [];
+        try {
+          const data = await bridge.apiGet("wordlists/files");
+          importState.files = (data && data.files) || [];
+          renderImportFiles();
+        } catch (e) {
+          showToast("加载文件列表失败：" + (e.message || e), "error");
+          renderImportFiles();
+        }
+        // Reset preview/import state on new file load
+        resetImportState();
+      }
+
+      function renderImportFiles() {
+        const files = importState.files;
+        const empty = $("#import-files-empty");
+        const wrap = $("#import-files-table-wrap");
+        const tbody = $("#import-files-tbody");
+        const actionsBar = $("#import-actions-bar");
+
+        if (!files.length) {
+          empty.style.display = "block";
+          wrap.style.display = "none";
+          actionsBar.style.display = "none";
+          return;
+        }
+        empty.style.display = "none";
+        wrap.style.display = "block";
+        actionsBar.style.display = "flex";
+        // Re-evaluate after checkboxes render: enable preview if any checked
+        const updatePreviewBtn = function () {
+          const cbs = $$("#import-files-tbody input[type='checkbox']:checked");
+          $("#btn-preview-import").disabled = cbs.length === 0;
+        };
+
+        tbody.innerHTML = "";
+        files.forEach((f) => {
+          const tr = document.createElement("tr");
+          tr.innerHTML =
+            "<td><input type='checkbox' data-file='" + escapeHtml(f.name) + "'></td>" +
+            "<td>" + escapeHtml(f.name) + "</td>" +
+            "<td>" + escapeHtml(formatFileSize(f.size)) + "</td>" +
+            "<td>" + escapeHtml(f.line_count != null ? f.line_count : "-") + "</td>";
+          tbody.appendChild(tr);
+          tr.querySelector("input[type='checkbox']").addEventListener("change", updatePreviewBtn);
+        });
+        updatePreviewBtn();
+      }
+
+      async function previewImport() {
+        const cbs = $$("#import-files-tbody input[type='checkbox']:checked");
+        const fileNames = cbs.map((cb) => cb.dataset.file);
+        if (!fileNames.length) {
+          showToast("请至少勾选一个文件", "error");
+          return;
+        }
+        $("#btn-preview-import").disabled = true;
+        try {
+          const data = await bridge.apiPost("wordlists/preview", { files: fileNames });
+          importState.previewEntries = (data && data.entries) || [];
+          importState.previewLoaded = true;
+          importState.importDone = false;
+          renderPreviewTable();
+          $("#import-preview-area").style.display = "block";
+          $("#import-execute-bar").style.display = "flex";
+          $("#import-result-area").style.display = "none";
+          $("#btn-execute-import").disabled = false;
+        } catch (e) {
+          showToast("预览失败：" + (e.message || e), "error");
+        } finally {
+          const cbsNow = $$("#import-files-tbody input[type='checkbox']:checked");
+          $("#btn-preview-import").disabled = cbsNow.length === 0;
+        }
+      }
+
+      function renderPreviewTable() {
+        const entries = importState.previewEntries;
+        const filter = $("#import-status-filter").value || "all";
+        const summary = $("#import-summary");
+        const tbody = $("#import-preview-tbody");
+
+        let countNew = 0, countExists = 0, countConflict = 0;
+        entries.forEach((e) => {
+          if (e.status === "new") countNew++;
+          else if (e.status === "exists") countExists++;
+          else if (e.status === "conflict") countConflict++;
+        });
+
+        summary.innerHTML =
+          "<span class='sum-item'>新词 <span class='sum-val' style='color:var(--success)'>" + countNew + "</span> 条</span>" +
+          "<span class='sum-item'>已存在 <span class='sum-val' style='color:var(--text-2)'>" + countExists + "</span> 条</span>" +
+          "<span class='sum-item'>冲突 <span class='sum-val' style='color:var(--warn)'>" + countConflict + "</span> 条</span>";
+
+        // Update execute button based on checked rows (new/conflict default checked)
+        let addCount = entries.filter((e) => e.status === "new").length;
+        let overwriteCount = 0;
+        updateExecuteBtn(addCount, 0, 0);
+
+        tbody.innerHTML = "";
+        const filtered = filter === "all" ? entries : entries.filter((e) => e.status === filter);
+        if (!filtered.length) {
+          tbody.innerHTML = "<tr><td colspan='5' class='empty' style='padding:12px'>无匹配条目</td></tr>";
+          return;
+        }
+
+        filtered.forEach((e) => {
+          const tr = document.createElement("tr");
+          const statusBadgeHtml = (() => {
+            if (e.status === "new") return "<span class='badge badge-new'>新词</span>";
+            if (e.status === "exists") return "<span class='badge badge-exists'>已存在</span>";
+            if (e.status === "conflict") return "<span class='badge badge-conflict'>冲突</span>";
+            return "<span class='badge'>" + escapeHtml(e.status) + "</span>";
+          })();
+
+          const actionHtml = (() => {
+            if (e.status === "new") return "<span style='color:var(--success);font-size:12px'>将新增</span>";
+            if (e.status === "exists") return "<span style='color:var(--text-2);font-size:12px'>将跳过</span>";
+            if (e.status === "conflict") {
+              return "<select class='import-select-sm import-conflict-sel' data-word='" + escapeHtml(e.word) + "'>" +
+                "<option value='skip'>跳过</option>" +
+                "<option value='overwrite'>覆盖为普通关键词</option>" +
+                "</select>";
+            }
+            return "";
+          })();
+
+          // 默认勾选 new 和 conflict（exists 不勾选——已存在无需导入）
+          const checked = e.status === "new" || e.status === "conflict";
+          tr.innerHTML =
+            "<td><input type='checkbox' class='preview-row-cb' data-word='" + escapeHtml(e.word) + "'" + (checked ? " checked" : "") + " /></td>" +
+            "<td style='max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" + escapeHtml(e.word) + "'>" + escapeHtml(e.word) + "</td>" +
+            "<td>" + escapeHtml(e.source_file) + "</td>" +
+            "<td>" + statusBadgeHtml + "</td>" +
+            "<td>" + actionHtml + "</td>";
+          tbody.appendChild(tr);
+        });
+
+        // 绑定预览行复选框 → 全选框联动 & 执行按钮更新
+        $$(".preview-row-cb").forEach((cb) => {
+          cb.addEventListener("change", () => {
+            updateSelectAllCheckbox();
+            recalcExecuteBtn();
+          });
+        });
+        // 绑定全选框
+        $("#preview-select-all").addEventListener("change", (ev) => {
+          const checked = ev.target.checked;
+          $$(".preview-row-cb").forEach((cb) => { cb.checked = checked; });
+          recalcExecuteBtn();
+        });
+        updateSelectAllCheckbox();
+
+        // 绑定 conflict select change → 更新按钮
+        $$(".import-conflict-sel").forEach((sel) => {
+          sel.addEventListener("change", () => recalcExecuteBtn());
+        });
+      }
+
+      function recalcExecuteBtn() {
+        const entries = importState.previewEntries;
+        let addCount = 0, overwriteCount = 0, skipCount = 0;
+        entries.forEach((e) => {
+          const cb = document.querySelector(".preview-row-cb[data-word='" + CSS.escape(e.word) + "']");
+          if (!cb || !cb.checked) return;  // 未勾选的不参与导入
+          if (e.status === "new") addCount++;
+          else if (e.status === "conflict") {
+            const sel = document.querySelector(".import-conflict-sel[data-word='" + CSS.escape(e.word) + "']");
+            if (sel && sel.value === "overwrite") overwriteCount++;
+            else skipCount++;
+          }
+        });
+        updateExecuteBtn(addCount, overwriteCount, skipCount);
+      }
+
+      function updateExecuteBtn(addCount, overwriteCount, skipCount) {
+        const btn = $("#btn-execute-import");
+        const parts = ["新增 " + addCount, "覆盖 " + overwriteCount];
+        if (skipCount > 0) parts.push("跳过 " + skipCount);
+        btn.textContent = "执行导入（" + parts.join(" / ") + "）";
+      }
+
+      /** 根据当前高亮行 checkbox 状态同步全选 checkbox 的 indeterminate/checked。 */
+      function updateSelectAllCheckbox() {
+        const cbs = $$(".preview-row-cb");
+        if (!cbs.length) return;
+        const all = $("#preview-select-all");
+        const checked = cbs.filter((cb) => cb.checked);
+        if (checked.length === 0) {
+          all.checked = false;
+          all.indeterminate = false;
+        } else if (checked.length === cbs.length) {
+          all.checked = true;
+          all.indeterminate = false;
+        } else {
+          all.checked = false;
+          all.indeterminate = true;
+        }
+      }
+
+      function applyConflictQuickAction(action) {
+        $$(".import-conflict-sel").forEach((sel) => {
+          sel.value = action;
+        });
+        recalcExecuteBtn();
+      }
+
+      async function executeImport() {
+        const btn = $("#btn-execute-import");
+        const entries = importState.previewEntries;
+        const actions = [];
+
+        entries.forEach((e) => {
+          const cb = document.querySelector(".preview-row-cb[data-word='" + CSS.escape(e.word) + "']");
+          // 未勾选的词不参与导入
+          if (!cb || !cb.checked) return;
+
+          if (e.status === "new") {
+            actions.push({ word: e.word, action: "add" });
+          } else if (e.status === "exists") {
+            actions.push({ word: e.word, action: "skip" });
+          } else if (e.status === "conflict") {
+            const sel = document.querySelector(".import-conflict-sel[data-word='" + CSS.escape(e.word) + "']");
+            const action = sel ? sel.value : "skip";
+            if (action === "skip") {
+              actions.push({ word: e.word, action: "skip" });
+            } else if (action === "overwrite") {
+              actions.push({ word: e.word, action: "overwrite" });
+            }
+          }
+        });
+
+        btn.disabled = true;
+        btn.textContent = "导入中...";
+        try {
+          const data = await bridge.apiPost("wordlists/import", { actions: actions });
+          // data: {added, skipped, overwritten, errors, error_details?}
+          const added = data.added || 0;
+          const skipped = data.skipped || 0;
+          const overwritten = data.overwritten || 0;
+          const errors = data.errors || 0;
+          importState.importDone = true;
+
+          let resultHtml = "<div class='import-result'>";
+          resultHtml += "<div class='result-title'>✅ 导入完成：新增 " + added + " 条、跳过 " + skipped + " 条、覆盖 " + overwritten + " 条</div>";
+          if (errors > 0 && data.error_details && data.error_details.length) {
+            resultHtml += "<div class='result-errors'><strong>错误详情：</strong>";
+            data.error_details.forEach((ed) => {
+              resultHtml += "<div>" + escapeHtml(ed.word) + "（" + escapeHtml(ed.action) + "）：" + escapeHtml(ed.reason) + "</div>";
+            });
+            resultHtml += "</div>";
+          }
+          resultHtml += "<div style='margin-top:10px'><button class='btn' id='btn-import-done'>完成</button></div>";
+          resultHtml += "</div>";
+
+          const resultArea = $("#import-result-area");
+          resultArea.innerHTML = resultHtml;
+          resultArea.style.display = "block";
+          $("#import-execute-bar").style.display = "none";
+
+          // Bind "完成" button
+          $("#btn-import-done").addEventListener("click", () => {
+            resetImportState();
+            // Uncheck all file checkboxes and refresh file list
+            $$("#import-files-tbody input[type='checkbox']").forEach((cb) => { cb.checked = false; });
+            loadImportFiles();
+          });
+        } catch (e) {
+          showToast("导入失败：" + (e.message || e), "error");
+          btn.disabled = false;
+          recalcExecuteBtn();
+        }
+      }
+
+      function resetImportState() {
+        importState.previewEntries = [];
+        importState.previewLoaded = false;
+        importState.importDone = false;
+        $("#import-preview-area").style.display = "none";
+        $("#import-execute-bar").style.display = "none";
+        $("#import-result-area").style.display = "none";
+        $("#import-summary").innerHTML = "";
+        $("#import-preview-tbody").innerHTML = "";
+        $("#btn-execute-import").disabled = false;
+        recalcExecuteBtn();
+      }
+
+      // Import tab event bindings
+      $("#btn-refresh-files").addEventListener("click", () => loadImportFiles());
+      $("#btn-preview-import").addEventListener("click", () => previewImport());
+      $("#btn-execute-import").addEventListener("click", () => executeImport());
+      $("#btn-conflict-skip-all").addEventListener("click", () => applyConflictQuickAction("skip"));
+      $("#btn-conflict-overwrite-all").addEventListener("click", () => applyConflictQuickAction("overwrite"));
+      $("#import-status-filter").addEventListener("change", () => {
+        if (importState.previewLoaded) renderPreviewTable();
+      });
+
+      /* ============================================================
+       * 初始化
+       * ============================================================ */
+      async function init() {
+        // bridge 由 AstrBot 注入到 window.AstrBotPluginPage
+        bridge = window.AstrBotPluginPage;
+        if (!bridge) {
+          $("#header-status").innerHTML =
+            '<span style="color:var(--danger)">bridge 未就绪，请通过 AstrBot WebUI 打开本页</span>';
+          return;
+        }
+        try {
+          await bridge.ready();
+        } catch (e) {
+          // ready 失败不阻断，仍尝试加载
+          console.warn("bridge.ready 失败:", e);
+        }
+
+        // 初始加载违规记录 Tab 的统计数据 + 列表
+        await loadStats();
+        await loadRecords();
+      }
+
+      // DOMContentLoaded 后启动
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", init);
+      } else {
+        init();
+      }
+    })();
+  </script>
+</body>
+</html>

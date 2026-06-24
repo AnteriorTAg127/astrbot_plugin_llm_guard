@@ -1,0 +1,105 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "插件总开关",
+    "default": true,
+    "hint": "是否启用内容审查功能"
+  },
+  "audit_group_only": {
+    "type": "bool",
+    "description": "仅群聊生效（私聊不审查）",
+    "default": true,
+    "hint": "开启后仅对群聊消息进行审查，私聊消息不审查"
+  },
+  "admin_exempt": {
+    "type": "bool",
+    "description": "管理员消息豁免",
+    "default": true,
+    "hint": "开启后管理员发送的消息不进行审查"
+  },
+  "whitelist_users": {
+    "type": "list",
+    "description": "用户ID白名单（豁免审查）",
+    "default": [],
+    "items": {
+      "type": "string"
+    },
+    "hint": "白名单内用户的消息不进行审查"
+  },
+  "keyword_block_enabled": {
+    "type": "bool",
+    "description": "关键词初筛开关",
+    "default": true,
+    "hint": "开启后先通过关键词初筛命中直接拦截，关闭则仅依赖 LLM 判定"
+  },
+  "llm_judge_enabled": {
+    "type": "bool",
+    "description": "LLM 兜底判定开关",
+    "default": true,
+    "hint": "开启后对关键词未命中的可疑消息使用 LLM 进行合规判定"
+  },
+  "recent_chat_n": {
+    "type": "int",
+    "description": "会话 LLM 历史条数 n",
+    "default": 10,
+    "minimum": 0,
+    "maximum": 100,
+    "hint": "LLM 判定时取最近 n 条会话历史作为上下文"
+  },
+  "recent_group_m": {
+    "type": "int",
+    "description": "群聊原始消息条数 m",
+    "default": 8,
+    "minimum": 0,
+    "maximum": 100,
+    "hint": "LLM 判定时取最近 m 条群聊原始消息作为上下文"
+  },
+  "llm_provider_id": {
+    "type": "string",
+    "description": "专用审查 provider id，留空则回退会话当前 provider",
+    "default": "",
+    "hint": "指定用于内容审查的 LLM 提供商 ID，留空时使用会话当前的 provider"
+  },
+  "llm_judge_system_prompt": {
+    "type": "string",
+    "description": "判定用 system prompt",
+    "default": "你是一个内容合规审核助手。请判断用户消息在给定聊天上下文中是否合规。\n判断标准：是否含有违法违规、人身攻击、色情低俗、暴力恐怖、政治敏感、广告刷屏等不适宜内容由机器人回复的内容。\n仅返回 JSON：{\"compliant\": true/false, \"reason\": \"简短中文理由\"}，不要输出其他内容。",
+    "hint": "LLM 合规判定使用的 system prompt，要求模型仅返回 JSON 结果"
+  },
+  "llm_judge_timeout": {
+    "type": "int",
+    "description": "判定 LLM 超时秒数",
+    "default": 30,
+    "minimum": 1,
+    "maximum": 300,
+    "hint": "调用 LLM 进行合规判定的超时时间（秒）"
+  },
+  "block_notify_user": {
+    "type": "bool",
+    "description": "阻断时是否给用户提示",
+    "default": true,
+    "hint": "开启后拦截消息时向用户发送提示文案"
+  },
+  "block_notify_text": {
+    "type": "string",
+    "description": "阻断提示文案",
+    "default": "⚠️ 该消息包含违规内容，已被拦截。",
+    "hint": "拦截消息时发送给用户的提示文案"
+  },
+  "group_buffer_capacity": {
+    "type": "int",
+    "description": "群聊原始消息环形缓冲容量上限",
+    "default": 50,
+    "minimum": 10,
+    "maximum": 1000,
+    "hint": "群聊原始消息环形缓冲区的最大容量（条数）"
+  },
+  "record_retention_days": {
+    "type": "int",
+    "description": "违规记录保留天数（0=永久）",
+    "default": 90,
+    "minimum": 0,
+    "maximum": 36500,
+    "hint": "违规记录的保留天数，设为 0 表示永久保留"
+  }
+}

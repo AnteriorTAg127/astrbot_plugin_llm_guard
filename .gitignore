@@ -1,3 +1,27 @@
+# 开发过程文件
+开发/
+
+# 插件本地数据目录（AstrBot 运行时产生的本地数据）
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# 测试与缓存
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
