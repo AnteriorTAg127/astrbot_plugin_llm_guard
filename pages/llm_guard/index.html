@@ -378,6 +378,10 @@
       background: rgba(239, 68, 68, 0.12);
       color: var(--danger);
     }
+    .badge-keyword-cleared {
+      background: rgba(16, 185, 129, 0.15);
+      color: var(--success);
+    }
     .badge-type-llm {
       background: rgba(168, 85, 247, 0.12);
       color: #a855f7;
@@ -1325,14 +1329,20 @@
           let typeBadge;
           if (row.reason_type === "keyword") {
             typeBadge = '<span class="badge badge-type-keyword">关键词</span>';
-            reasonHtml =
-              typeBadge + " " + escapeHtml(row.matched_keyword || "(未记录命中词)");
+            let kwPart = escapeHtml(row.matched_keyword || "(未记录命中词)");
+            if (row.llm_reason) {
+              kwPart +=
+                "<span style='color:var(--text-2);margin-left:6px'>" +
+                escapeHtml(row.llm_reason) +
+                "</span>";
+            }
+            reasonHtml = typeBadge + " " + kwPart;
           } else if (row.reason_type === "llm") {
             typeBadge = '<span class="badge badge-type-llm">LLM</span>';
             reasonHtml =
               typeBadge + " " + escapeHtml(row.llm_reason || "(无理由)");
           } else if (row.reason_type === "keyword_cleared") {
-            typeBadge = '<span class="badge" style="background:rgba(16,185,129,0.15);color:#10b981">关键词→LLM放行</span>';
+            typeBadge = '<span class="badge badge-keyword-cleared">关键词→LLM放行</span>';
             reasonHtml =
               typeBadge + " " + escapeHtml(row.matched_keyword || "") +
               (row.llm_reason ? " → " + escapeHtml(row.llm_reason) : "");
@@ -1426,9 +1436,15 @@
         // 原因详情
         let reasonDetail = "";
         if (row.reason_type === "keyword") {
-          reasonDetail =
+          let html =
             "<div class='detail-section-title'>命中关键词</div>" +
             "<div class='detail-raw'>" + escapeHtml(row.matched_keyword || "(空)") + "</div>";
+          if (row.llm_reason) {
+            html +=
+              "<div style='margin-top:6px' class='detail-section-title'>LLM 复核理由（关键词命中后 LLM 也判定不合规）</div>" +
+              "<div class='detail-raw'>" + escapeHtml(row.llm_reason) + "</div>";
+          }
+          reasonDetail = html;
         } else if (row.reason_type === "llm") {
           reasonDetail =
             "<div class='detail-section-title'>LLM 判定理由</div>" +

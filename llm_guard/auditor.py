@@ -19,7 +19,7 @@ from astrbot.api import logger
 
 from .config import Config
 from .group_buffer import GroupBuffer
-from .judge import judge
+from .judge import _JudgeOutcome, judge
 from .matcher import KeywordMatcher
 
 __all__ = ["AuditResult", "audit"]
@@ -110,22 +110,30 @@ async def audit(  # noqa: PLR0913 - 参数为编排所需依赖，集中注入�
             if matched:
                 if config.llm_judge_enabled:
                     # 关键词命中后，继续 LLM 复核：合规则放行，不合规才阻断
-                    ok, reason = await judge(event, context, config, group_buffer)
+                    ok, reason, outcome = await judge(
+                        event, context, config, group_buffer,
+                        matched_keyword=matched,
+                    )
                     if ok:
-                        # LLM 复核通过：放行，标记 keyword_cleared_by_llm
-                        return AuditResult(
-                            blocked=False,
-                            matched_keyword=matched,
-                            llm_reason=reason or "",
-                            raw_text=raw_text,
-                            keyword_cleared_by_llm=True,
-                        )
-                    # LLM 复核也未通过：阻断，记关键词+LLM双重原因
+                        if outcome == _JudgeOutcome.LLM_APPROVED:
+                            # LLM 明确批准：放行，写记录
+                            return AuditResult(
+                                blocked=False,
+                                reason_type="keyword",
+                                matched_keyword=matched,
+                                llm_reason=reason,
+                                raw_text=raw_text,
+                                keyword_cleared_by_llm=True,
+                            )
+                        # LLM 超时/异常/不可解析：保守放行，不写记录（与兜底路径一致）
+                        return AuditResult(blocked=False, raw_text=raw_text)
+                    # LLM 明确拒绝：阻断；llm_reason 已填充，reason_type="keyword"
+                    # （前端表格在 llm_reason 非空时一并展示，可区分纯关键词阻断）
                     return AuditResult(
                         blocked=True,
                         reason_type="keyword",
                         matched_keyword=matched,
-                        llm_reason=reason or "",
+                        llm_reason=reason,
                         raw_text=raw_text,
                     )
                 # LLM 复核未开启：直接阻断
@@ -138,8 +146,9 @@ async def audit(  # noqa: PLR0913 - 参数为编排所需依赖，集中注入�
 
         # --- LLM 兜底判定（仅关键词未命中时）---
         if config.llm_judge_enabled:
-            # judge 已在内部消化超时/异常并返回 (True, "")（放行），故这里仅在 not ok 时阻断。
-            ok, reason = await judge(event, context, config, group_buffer)
+            # judge 已在内部消化超时/异常并返回 (True, "", outcome)（放行），
+            # 故这里仅在 not ok 时阻断。outcome 在此路径不影响逻辑。
+            ok, reason, _outcome = await judge(event, context, config, group_buffer)
             if not ok:
                 return AuditResult(
                     blocked=True,

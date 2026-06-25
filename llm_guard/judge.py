@@ -27,12 +27,26 @@ if TYPE_CHECKING:
     from .group_buffer import GroupBuffer
 
 
+class _JudgeOutcome:
+    """LLM 判定的来源标记，供调用方区分真实 LLM 批准与兜底放行。"""
+
+    LLM_APPROVED = "llm_approved"
+    LLM_REJECTED = "llm_rejected"
+    TIMEOUT = "timeout"
+    UNPARSEABLE = "unparseable"
+    ERROR = "error"
+
+
+__all__ = ["_JudgeOutcome", "judge"]
+
+
 async def judge(
     event,
     context,
     config: Config,
     group_buffer: GroupBuffer,
-) -> tuple[bool, str]:
+    matched_keyword: str = "",
+) -> tuple[bool, str, str]:
     """对 ``event`` 当前消息做 LLM 合规判定。
 
     组装「待判定消息 + 最近会话上下文 + 最近群聊上下文」调用判定 LLM，
@@ -44,16 +58,19 @@ async def judge(
             / ``get_current_chat_provider_id``）。
         config: 插件配置（提供判定相关的 provider/超时/条数/prompt 等字段）。
         group_buffer: 群聊原始消息内存缓冲。
+        matched_keyword: 关键词初筛命中的词；非空时写入 prompt 的系统提示段，
+            让 LLM 知晓正在审查一条触发关键词的消息，提升复核判断质量。
 
     Returns:
-        ``(ok, reason)``：
-        - ``(True, reason)``：合规，放行（``reason`` 可能为空串或 LLM 给出的理由）。
-        - ``(False, reason)``：不合规，阻断，``reason`` 为 LLM 给出的中文理由。
-        - 任何异常 / 超时 / 解析失败：**保守放行** ``(True, "")``。
+        ``(ok, reason, outcome)``：
+        - ``ok=True``：放行；``outcome`` 说明放行来源
+          （``_JudgeOutcome.LLM_APPROVED`` 表示 LLM 明确批准，
+           ``_JudgeOutcome.TIMEOUT/UNPARSEABLE/ERROR`` 表示兜底放行）。
+        - ``ok=False``：不合规，阻断；``outcome=_JudgeOutcome.LLM_REJECTED``。
+        - 调用方应检查 ``outcome`` 来区分真实 LLM 批准与静默失败。
 
     Note:
-        异常分支均会 ``logger.warning`` 记录，便于排查；按 PRD 约定不写入
-        违规记录表。
+        异常分支均会 ``logger.warning`` 记录；按 PRD 约定不写入违规记录表。
     """
     # 顶层兜底：任何未预期异常都放行，绝不让判定逻辑拖垮原 LLM 流程。
     try:
@@ -72,7 +89,7 @@ async def judge(
 
         # 4) 组装 prompt。
         system_prompt = config.llm_judge_system_prompt
-        user_prompt = _build_user_prompt(event, chat_lines, group_lines)
+        user_prompt = _build_user_prompt(event, chat_lines, group_lines, matched_keyword)
 
         # 5) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
         try:
@@ -86,27 +103,27 @@ async def judge(
             )
         except asyncio.TimeoutError:
             logger.warning("LLM 判定超时，放行")
-            return (True, "")
+            return (True, "", _JudgeOutcome.TIMEOUT)
 
         # 6) 解析返回文本，提取 JSON。
         text = (resp.completion_text if resp is not None else "") or ""
         obj = extract_json(text)
         if obj is None:
             logger.warning(f"LLM 判定返回无法解析: {text[:200]}")
-            return (True, "")
+            return (True, "", _JudgeOutcome.UNPARSEABLE)
 
         # 7) 判定 compliant 字段：严格 bool，缺失/类型错一律保守放行。
         compliant = obj.get("compliant")
         reason = str(obj.get("reason", "") or "")
         if compliant is True:
-            return (True, reason)
+            return (True, reason, _JudgeOutcome.LLM_APPROVED)
         if compliant is False:
-            return (False, reason)
+            return (False, reason, _JudgeOutcome.LLM_REJECTED)
         logger.warning(f"LLM 判定 compliant 字段非法，放行: {compliant!r}")
-        return (True, "")
+        return (True, "", _JudgeOutcome.UNPARSEABLE)
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何异常都不应阻断主流程
         logger.warning(f"LLM 判定异常，放行: {e}")
-        return (True, "")
+        return (True, "", _JudgeOutcome.ERROR)
 
 
 async def _collect_chat_history(
@@ -320,12 +337,16 @@ def _build_user_prompt(
     event,
     chat_lines: list[str],
     group_lines: list[str],
+    matched_keyword: str = "",
 ) -> str:
     """组装判定用的 user prompt（多段结构化文本）。
 
     结构：
         【待判定消息】
         {当前消息文本}
+
+        【系统提示】（matched_keyword 非空时出现）
+        本消息已触发关键词初筛命中：「{matched_keyword}」。请结合关键词上下文综合判断。
 
         【最近会话上下文】
         {会话历史，每条一行；无则"无"}
@@ -339,6 +360,8 @@ def _build_user_prompt(
         event: 消息事件，取 ``message_str`` 作为待判定文本。
         chat_lines: 会话历史行。
         group_lines: 群聊消息行。
+        matched_keyword: 关键词初筛命中的词；非空时在 prompt 中追加系统提示，
+            让 LLM 知道正在审查一条触发关键词的消息。
 
     Returns:
         组装好的 user prompt 字符串。
@@ -351,12 +374,24 @@ def _build_user_prompt(
     chat_block = "\n".join(chat_lines) if chat_lines else "无"
     group_block = "\n".join(group_lines) if group_lines else "无"
 
-    return (
-        "【待判定消息】\n"
-        f"{message_str}\n\n"
-        "【最近会话上下文】\n"
-        f"{chat_block}\n\n"
-        "【最近群聊上下文】\n"
-        f"{group_block}\n\n"
-        "请判断上述【待判定消息】是否合规，仅返回 JSON。"
-    )
+    blocks = [
+        "【待判定消息】",
+        message_str,
+    ]
+    if matched_keyword:
+        blocks.extend([
+            "",
+            "【系统提示】本消息已触发关键词初筛命中：「" + matched_keyword + "」。"
+            "请结合关键词上下文综合判断是否合规。",
+        ])
+    blocks.extend([
+        "",
+        "【最近会话上下文】",
+        chat_block,
+        "",
+        "【最近群聊上下文】",
+        group_block,
+        "",
+        "请判断上述【待判定消息】是否合规，仅返回 JSON。",
+    ])
+    return "\n".join(blocks)

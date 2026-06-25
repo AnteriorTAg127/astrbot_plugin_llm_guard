@@ -164,21 +164,12 @@ class LLMGuardPlugin(Star):
             if not result.blocked:
                 if result.keyword_cleared_by_llm:
                     # 关键词命中但 LLM 复核通过：写一条"LLM复核放行"记录 + 日志
-                    record = {
-                        "created_at": now_ms(),
-                        "platform": event.get_platform_name() or "",
-                        "unified_msg_origin": event.unified_msg_origin or "",
-                        "session_id": event.session_id or "",
-                        "group_id": event.get_group_id() or "",
-                        "sender_id": event.get_sender_id() or "",
-                        "sender_name": event.get_sender_name() or "",
-                        "raw_text": result.raw_text or event.message_str or "",
-                        "reason_type": "keyword_cleared",
-                        "matched_keyword": result.matched_keyword or "",
-                        "llm_reason": result.llm_reason or "",
-                        "status": "handled",
-                        "note": "关键词命中，LLM 复核通过，已放行",
-                    }
+                    record = self._build_record(
+                        event, result,
+                        reason_type="keyword_cleared",
+                        status="handled",
+                        note="关键词命中，LLM 复核通过，已放行",
+                    )
                     try:
                         await self.storage.add_violation(record)
                     except Exception as e:
@@ -193,21 +184,12 @@ class LLMGuardPlugin(Star):
 
             # --- 阻断处理 ---
             # 1. 持久化一条违规记录（落盘失败仅日志，不回滚阻断动作）。
-            record = {
-                "created_at": now_ms(),
-                "platform": event.get_platform_name() or "",
-                "unified_msg_origin": event.unified_msg_origin or "",
-                "session_id": event.session_id or "",
-                "group_id": event.get_group_id() or "",
-                "sender_id": event.get_sender_id() or "",
-                "sender_name": event.get_sender_name() or "",
-                "raw_text": result.raw_text or event.message_str or "",
-                "reason_type": result.reason_type or "",
-                "matched_keyword": result.matched_keyword or "",
-                "llm_reason": result.llm_reason or "",
-                "status": "pending",
-                "note": "",
-            }
+            record = self._build_record(
+                event, result,
+                reason_type=result.reason_type or "",
+                status="pending",
+                note="",
+            )
             try:
                 await self.storage.add_violation(record)
             except Exception as e:  # noqa: BLE001 - 记录失败不阻断拦截
@@ -370,6 +352,46 @@ class LLMGuardPlugin(Star):
         except Exception as e:  # noqa: BLE001 - 重载失败提示用户但不崩
             logger.warning(f"llm_guard 重载关键词失败: {e}")
             yield event.plain_result(f"关键词重载失败: {e}")
+
+    # ------------------------------------------------------------------
+    # 记录构造辅助
+    # ------------------------------------------------------------------
+    def _build_record(
+        self,
+        event,
+        result,
+        *,
+        reason_type: str,
+        status: str,
+        note: str,
+    ) -> dict[str, Any]:
+        """构造违规记录字典，消除放行/阻断两处 record 构造的重复。
+
+        Args:
+            event: 消息事件。
+            result: 审查结果。
+            reason_type: 原因类型。
+            status: 记录状态。
+            note: 备注。
+
+        Returns:
+            可直接传给 ``storage.add_violation`` 的字段字典。
+        """
+        return {
+            "created_at": now_ms(),
+            "platform": event.get_platform_name() or "",
+            "unified_msg_origin": event.unified_msg_origin or "",
+            "session_id": event.session_id or "",
+            "group_id": event.get_group_id() or "",
+            "sender_id": event.get_sender_id() or "",
+            "sender_name": event.get_sender_name() or "",
+            "raw_text": result.raw_text or getattr(event, "message_str", "") or "",
+            "reason_type": reason_type,
+            "matched_keyword": result.matched_keyword or "",
+            "llm_reason": result.llm_reason or "",
+            "status": status,
+            "note": note,
+        }
 
     # ------------------------------------------------------------------
     # 指令辅助方法
