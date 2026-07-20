@@ -8,6 +8,8 @@ data/
 
 # Claude Code 本地配置（settings.local.json 等，不提交）
 .claude/
+# Claude Code 项目指令文件（仅本地开发辅助，永不跟踪）
+CLAUDE.md
 
 # Python
 __pycache__/
