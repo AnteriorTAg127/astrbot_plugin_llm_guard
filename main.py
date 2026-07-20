@@ -7,11 +7,19 @@ GitHub: https://github.com/AnteriorTAg127/astrbot_plugin_llm_guard
 注册 Web API。所有业务逻辑分落在 ``llm_guard`` 子包各模块中，本文件不内联
 审查算法。
 
-审查链路总览（详见 prd.md §2.3）：
+审查链路总览（v1.0.3，详见 prd.md §3.1）：
     群消息到达 → 监听器写入群缓冲（不阻断）
-    若触发 LLM → on_llm_request 钩子：
-        关键词初筛 命中 → stop_event + 写记录 + 可选提示
-        关键词未命中 → LLM 兜底判定 → 不合规 → 同上阻断；合规 → 放行
+    若触发 LLM → on_llm_request 钩子调用 audit()：
+        前置豁免（enabled / 仅群聊 / 管理员 / 白名单）→ 空文本短路放行
+        关键词命中：
+            复核开（llm_judge_enabled）→ LLM 盲审复核（先查判定缓存）：
+                合规或低置信拒绝 → 放行并写 keyword_cleared 记录
+                不合规且置信度≥阈值 → 阻断，reason_type="keyword_llm"
+            复核关 → 直接阻断，reason_type="keyword"
+        关键词未命中：
+            兜底开（llm_fallback_enabled）→ LLM 兜底判定（先查判定缓存）
+            兜底关（默认）→ 直接放行，不消耗 LLM
+    各路径计数汇入进程级 metrics，经 status 指令与 GET /metrics 可观测。
     任何异常均放行，绝不拖垮原 LLM 流程。
 """
 
@@ -19,6 +27,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from pathlib import Path
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
@@ -26,9 +35,14 @@ from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .llm_guard.auditor import audit
-from .llm_guard.config import Config
+from .llm_guard.config import (
+    DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
+    LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
+    Config,
+)
 from .llm_guard.group_buffer import GroupBuffer
 from .llm_guard.matcher import KeywordMatcher
+from .llm_guard.metrics import metrics
 from .llm_guard.storage import Storage
 from .llm_guard.utils import now_ms, parse_keyword_input
 
@@ -82,22 +96,43 @@ class LLMGuardPlugin(Star):
         self.storage = Storage(str(db_path))
         await self.storage.init()
 
-        # 3. 读取运行时配置视图。
+        # 3. 一次性默认判定 prompt 迁移（v1.0.3）：仅当保存值**精确等于**旧默认串
+        #    时替换为新盲审版，任何自定义 prompt 绝不动；失败仅日志，不影响初始化。
+        try:
+            saved = (
+                self.config.get("llm_judge_system_prompt")
+                if isinstance(self.config, dict)
+                else None
+            )
+            if saved == LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT:
+                self.config["llm_judge_system_prompt"] = DEFAULT_LLM_JUDGE_SYSTEM_PROMPT
+                save = getattr(self.config, "save_config", None)
+                if callable(save):
+                    save()
+                logger.info(
+                    "llm_guard: 检测到旧版默认判定 prompt,已升级为 v1.0.3 盲审版"
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"llm_guard 判定 prompt 迁移失败(不影响使用): {e}")
+
+        # 4. 读取运行时配置视图。
         cfg = Config.from_config(self.config)
 
-        # 4. 创建群聊原始消息环形缓冲。
+        # 5. 创建群聊原始消息环形缓冲。
         self.group_buffer = GroupBuffer(cfg.group_buffer_capacity)
 
-        # 5. 按 storage 中现有关键词构造匹配器（空列表也无妨）。
-        self.matcher = KeywordMatcher(await self._load_keywords())
+        # 6. 按 storage 中现有关键词构造匹配器（空列表也无妨；穿入词边界策略）。
+        self.matcher = KeywordMatcher(
+            await self._load_keywords(), word_boundary=cfg.keyword_word_boundary
+        )
 
-        # 6. 清理超过保留期的违规记录：失败仅日志，不影响插件可用性。
+        # 7. 清理超过保留期的违规记录：失败仅日志，不影响插件可用性。
         try:
             await self.storage.clear_expired(now_ms(), cfg.record_retention_days)
         except Exception as e:  # noqa: BLE001 - 清理失败不应阻断初始化
             logger.warning(f"llm_guard 清理过期违规记录失败: {e}")
 
-        # 7. 注册 Web API（panel/前端通过这些路由读写数据与配置）。
+        # 8. 注册 Web API（panel/前端通过这些路由读写数据与配置）。
         try:
             from .llm_guard.web_api import register_routes
 
@@ -165,7 +200,8 @@ class LLMGuardPlugin(Star):
                 if result.keyword_cleared_by_llm:
                     # 关键词命中但 LLM 复核通过：写一条"LLM复核放行"记录 + 日志
                     record = self._build_record(
-                        event, result,
+                        event,
+                        result,
                         reason_type="keyword_cleared",
                         status="handled",
                         note="关键词命中，LLM 复核通过，已放行",
@@ -185,7 +221,8 @@ class LLMGuardPlugin(Star):
             # --- 阻断处理 ---
             # 1. 持久化一条违规记录（落盘失败仅日志，不回滚阻断动作）。
             record = self._build_record(
-                event, result,
+                event,
+                result,
                 reason_type=result.reason_type or "",
                 status="pending",
                 note="",
@@ -232,8 +269,8 @@ class LLMGuardPlugin(Star):
             "/llm_guard status — 查看开关与统计\n"
             "/llm_guard on — 开启审查\n"
             "/llm_guard off — 关闭审查\n"
-            "/llm_guard judge on — 开启 LLM 兜底判定\n"
-            "/llm_guard judge off — 关闭 LLM 兜底判定\n"
+            "/llm_guard judge on — 开启关键词命中后 LLM 复核\n"
+            "/llm_guard judge off — 关闭关键词命中后 LLM 复核\n"
             "/llm_guard kw list — 列出关键词\n"
             "/llm_guard kw add <word> — 添加关键词（/.../ 视为正则）\n"
             "/llm_guard kw del <word> — 删除关键词\n"
@@ -254,16 +291,46 @@ class LLMGuardPlugin(Star):
             logger.warning(f"llm_guard 统计近24h违规失败: {e}")
             recent_24h = -1
         kw_count = self.matcher.keywords_count() if self.matcher else 0
+        # 判定缓存展示：ttl 或 size 任一 ≤0 即视为禁用。
+        if cfg.judge_cache_ttl > 0 and cfg.judge_cache_size > 0:
+            cache_text = f"{cfg.judge_cache_ttl}s / 容量 {cfg.judge_cache_size}"
+        else:
+            cache_text = "已禁用"
+        # metrics 快照（比率的除零保护由 snapshot 内部处理，直接格式化即可）。
+        try:
+            snap = metrics.snapshot()
+            ratios = snap["ratios"]
+            stats_text = (
+                f"  LLM 调用率 = {ratios['llm_call_rate']:.2%}\n"
+                f"  缓存命中率 = {ratios['cache_hit_rate']:.2%}\n"
+                f"  审查消息数 audited_total = {snap.get('audited_total', 0)}\n"
+                f"  LLM 新鲜调用 llm_calls = {snap.get('llm_calls', 0)}\n"
+                f"  缓存命中 cache_hits = {snap.get('cache_hits', 0)}"
+            )
+        except Exception as e:  # noqa: BLE001 - 统计不可用不应阻断 status 展示
+            logger.warning(f"llm_guard 读取 metrics 快照失败: {e}")
+            stats_text = (
+                "  LLM 调用率 = 统计不可用\n"
+                "  缓存命中率 = 统计不可用\n"
+                "  审查消息数 audited_total = 统计不可用\n"
+                "  LLM 新鲜调用 llm_calls = 统计不可用\n"
+                "  缓存命中 cache_hits = 统计不可用"
+            )
         text = (
             "LLM Guard 状态：\n"
             f"  总开关 enabled = {cfg.enabled}\n"
             f"  关键词初筛 keyword_block_enabled = {cfg.keyword_block_enabled}\n"
-            f"  LLM 判定 llm_judge_enabled = {cfg.llm_judge_enabled}\n"
+            f"  关键词复核 llm_judge_enabled = {cfg.llm_judge_enabled}\n"
+            f"  LLM 兜底 llm_fallback_enabled = {cfg.llm_fallback_enabled}\n"
+            f"  阻断置信度阈值 llm_block_confidence = {cfg.llm_block_confidence}\n"
+            f"  词边界 keyword_word_boundary = {cfg.keyword_word_boundary}\n"
+            f"  判定缓存 = {cache_text}\n"
             f"  会话历史 n = {cfg.recent_chat_n}\n"
             f"  群聊上下文 m = {cfg.recent_group_m}\n"
             f"  审查 provider = {cfg.llm_provider_id or '(回退会话当前 provider)'}\n"
             f"  近 24h 违规数 = {recent_24h}\n"
-            f"  关键词数 = {kw_count}"
+            f"  关键词数 = {kw_count}\n"
+            f"{stats_text}"
         )
         yield event.plain_result(text)
 
@@ -294,14 +361,14 @@ class LLMGuardPlugin(Star):
     async def cmd_judge(
         self, event: AstrMessageEvent, action: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
-        """切换 LLM 兜底判定开关：``/llm_guard judge on|off``。"""
+        """切换关键词命中后 LLM 复核开关：``/llm_guard judge on|off``。"""
         action = (action or "").strip().lower()
         if action == "on":
             ok = self._set_config("llm_judge_enabled", True)
-            msg = "LLM 兜底判定已开启" if ok else "LLM Guard 配置保存失败"
+            msg = "关键词命中后 LLM 复核已开启" if ok else "LLM Guard 配置保存失败"
         elif action == "off":
             ok = self._set_config("llm_judge_enabled", False)
-            msg = "LLM 兜底判定已关闭" if ok else "LLM Guard 配置保存失败"
+            msg = "关键词命中后 LLM 复核已关闭" if ok else "LLM Guard 配置保存失败"
         else:
             msg = "用法：/llm_guard judge on|off"
         yield event.plain_result(msg)
@@ -345,7 +412,11 @@ class LLMGuardPlugin(Star):
     ) -> AsyncGenerator[MessageEventResult, None]:
         """从 storage 重新加载关键词到匹配器缓存。"""
         try:
-            self.matcher.reload(await self._load_keywords())
+            cfg = Config.from_config(self.config)
+            self.matcher.reload(
+                await self._load_keywords(),
+                word_boundary=cfg.keyword_word_boundary,
+            )
             yield event.plain_result(
                 f"关键词缓存已重载，当前 {self.matcher.keywords_count()} 条"
             )
@@ -464,8 +535,11 @@ class LLMGuardPlugin(Star):
             return f"添加关键词失败: {e}"
         if not success:
             return f"关键词已存在，未重复添加：{word}"
-        # 写入成功，重载匹配器缓存使其即时生效。
-        self.matcher.reload(await self._load_keywords())
+        # 写入成功，重载匹配器缓存使其即时生效（穿入当前词边界策略）。
+        cfg = Config.from_config(self.config)
+        self.matcher.reload(
+            await self._load_keywords(), word_boundary=cfg.keyword_word_boundary
+        )
         tag = "（正则）" if is_regex else ""
         return f"已添加关键词{tag}：{word}（当前共 {self.matcher.keywords_count()} 条）"
 
@@ -483,7 +557,11 @@ class LLMGuardPlugin(Star):
             return f"删除关键词失败: {e}"
         if not removed:
             return f"未找到该关键词：{word}"
-        self.matcher.reload(await self._load_keywords())
+        # 删除成功，重载匹配器缓存（穿入当前词边界策略）。
+        cfg = Config.from_config(self.config)
+        self.matcher.reload(
+            await self._load_keywords(), word_boundary=cfg.keyword_word_boundary
+        )
         return f"已删除关键词：{word}（当前共 {self.matcher.keywords_count()} 条）"
 
     # ------------------------------------------------------------------

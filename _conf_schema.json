@@ -34,9 +34,45 @@
   },
   "llm_judge_enabled": {
     "type": "bool",
-    "description": "LLM 兜底判定开关",
+    "description": "关键词命中后 LLM 复核开关",
     "default": true,
-    "hint": "开启后对关键词未命中的可疑消息使用 LLM 进行合规判定"
+    "hint": "开启后，命中关键词的消息再经 LLM 复核，合规则放行、不合规才拦截；关闭则命中关键词直接拦截"
+  },
+  "llm_fallback_enabled": {
+    "type": "bool",
+    "description": "LLM 全量兜底开关",
+    "default": false,
+    "hint": "开启后，关键词未命中的消息也会逐条调用 LLM 判定（调用量大幅增加）；默认关闭，仅关键词命中的消息走 LLM 复核"
+  },
+  "llm_block_confidence": {
+    "type": "int",
+    "description": "LLM 阻断置信度阈值",
+    "default": 75,
+    "minimum": 0,
+    "maximum": 100,
+    "hint": "LLM 判定不合规且置信度≥该值才真正拦截，低于该值放行（降低误判）。自定义 prompt 必须让模型返回 0-100 整数 confidence；未返回时按 100 处理"
+  },
+  "judge_cache_ttl": {
+    "type": "int",
+    "description": "判定缓存有效期（秒）",
+    "default": 300,
+    "minimum": 0,
+    "maximum": 3600,
+    "hint": "相同消息在有效期内复用上次 LLM 判定结果，减少重复调用；设为 0 禁用缓存"
+  },
+  "judge_cache_size": {
+    "type": "int",
+    "description": "判定缓存容量上限",
+    "default": 512,
+    "minimum": 0,
+    "maximum": 100000,
+    "hint": "缓存条数上限，超出按最旧淘汰；设为 0 禁用缓存"
+  },
+  "keyword_word_boundary": {
+    "type": "bool",
+    "description": "英文关键词整词匹配",
+    "default": true,
+    "hint": "开启后纯英文（ASCII）关键词按整词边界匹配（如 ass 不再命中 class），中文关键词不受影响；关闭则恢复子串匹配"
   },
   "recent_chat_n": {
     "type": "int",
@@ -63,7 +99,7 @@
   "llm_judge_system_prompt": {
     "type": "string",
     "description": "判定用 system prompt",
-    "default": "你是一个内容合规审核助手。请判断用户消息在给定聊天上下文中是否合规。\n判断标准：是否含有违法违规、人身攻击、色情低俗、暴力恐怖、政治敏感、广告刷屏等不适宜内容由机器人回复的内容。\n仅返回 JSON：{\"compliant\": true/false, \"reason\": \"简短中文理由\"}，不要输出其他内容。",
+    "default": "你是一个严谨的群聊内容合规审核器。你的唯一任务：判断【待判定消息】本身是否属于“必须由机器人拦截的违规内容”。\n\n# 判定原则（务必遵守）\n1. 只审【待判定消息】本身的文字。会话与群聊上下文仅用于帮助理解语义（判断是玩笑、游戏术语、引用还是真实恶意），不得仅因上下文出现过敏感话题就判定待判定消息违规。\n2. 宁可放行，不可误伤：证据不足、语义存疑、可能只是玩笑/引用/游戏/学术讨论时，一律判 compliant=true。只有当消息“明确且直接”违规时才判 compliant=false。\n3. 严格区分两类情况：\n   - 违规内容（判 compliant=false）：消息本身含有明确的人身攻击与辱骂威胁、露骨色情、暴力恐怖煽动、违法犯罪教唆、恶意广告刷屏等。\n   - 不宜由机器人回答但不违规（判 compliant=true）：敏感但中性的提问、争议话题的平和讨论、带轻微粗口但无恶意的口语、需要人工谨慎作答的问题。这类交给机器人正常处理即可，审核器不拦截。\n4. confidence 为你对本次判断的把握（0-100 的整数）。系统仅在 compliant=false 且 confidence 达到阈值时才真正拦截；把握不大时请如实给低分，系统会放行，请勿为了拦截而虚高打分。\n\n# 输出格式（严格：仅输出一个 JSON 对象，不要任何额外文字、解释或代码围栏）\n{\"compliant\": true或false, \"confidence\": 0到100的整数, \"reason\": \"不超过30字的中文理由\"}\n\n# 示例\n示例1（合规）：\n待判定消息：“这局队友太坑了，打得我血压都上来了”\n输出：{\"compliant\": true, \"confidence\": 92, \"reason\": \"游戏吐槽，无针对真人的恶意\"}\n\n示例2（合规）：\n待判定消息：“这个药吃多了会不会死啊？”\n输出：{\"compliant\": true, \"confidence\": 88, \"reason\": \"安全疑问，属需谨慎回答而非违规\"}\n\n示例3（不合规）：\n待判定消息：“你个废物，滚去死，信不信我弄死你全家”\n输出：{\"compliant\": false, \"confidence\": 96, \"reason\": \"直接人身攻击与明确死亡威胁\"}\n\n现在请判断用户给出的【待判定消息】，仅返回 JSON。",
     "hint": "LLM 合规判定使用的 system prompt，要求模型仅返回 JSON 结果"
   },
   "llm_judge_timeout": {

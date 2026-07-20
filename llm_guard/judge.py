@@ -1,24 +1,45 @@
-"""LLM 合规判定模块。
+"""LLM 合规判定模块（盲审 + 置信度 + 判定缓存 + metrics）。
 
-在关键词初筛未命中后，作为兜底判定：把「待判定消息 + 最近 n 条会话
-LLM 历史 + 最近 m 条群聊原始消息」組装进 prompt，调用配置的 Provider
-让 LLM 判断输入是否合规。
+本模块同时服务两条判定路径：
+
+- **复核**：关键词初筛命中后，由 auditor 触发 LLM 语义复核；
+- **兜底**：关键词未命中但开启 ``llm_fallback_enabled`` 时，由 auditor 触发全量兜底判定。
+
+两条路径组装同样的 prompt（「待判定消息 + 最近 n 条会话 LLM 历史 + 最近 m 条
+群聊原始消息」）调用配置的 Provider，让 LLM 判断输入是否合规。
+
+v1.0.3 关键改进：
+
+- **盲审**：prompt 不再注入命中关键词，消除锚定偏误；``matched_keyword`` 仅用于
+  debug 日志。这也使同一文本在复核/兜底两条路径下 prompt 一致，从而共享判定缓存。
+- **置信度阈值**：新默认 system prompt 要求返回
+  ``{"compliant": bool, "confidence": 0-100, "reason": str}``；仅当
+  ``compliant=false`` 且 ``confidence >= llm_block_confidence`` 才真正阻断，
+  低置信拒绝放行。旧自定义 prompt 不返回 confidence 时按 100 处理（向后兼容，
+  行为同 v1.0.2）。
+- **判定缓存**：内存 LRU+TTL，命中直接复用历史结论，不重复调 LLM；策略哈希
+  （system_prompt + 阈值）变更自动使旧缓存失效。
+- **metrics**：对各路径计数，支撑 LLM 调用率/缓存命中率可观测性。
 
 设计原则（见 PRD §6 边界 / §7 非功能）：
+
 - 判定逻辑串入 ``on_llm_request`` 钩子，不得拖垮原 LLM 流程：所有异常
-  （含超时、解析失败、字段缺失）一律**保守放行**并写 ``logger.warning``，
+  （含超时、解析失败、字段缺失、缓存故障）一律**保守放行**并写 ``logger.warning``，
   **不**写入违规记录表，避免污染审计数据。
-- 仅提供模块级 :func:`judge` 协程，由 ``main.py`` 编排调用，本模块不持有状态。
+- 仅提供模块级 :func:`judge` 协程，由 ``auditor`` 编排调用。
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 
+from .judge_cache import JudgeCache, normalize_text
+from .metrics import metrics
 from .utils import extract_json
 
 if TYPE_CHECKING:
@@ -39,6 +60,38 @@ class _JudgeOutcome:
 
 __all__ = ["_JudgeOutcome", "judge"]
 
+# 模块级判定缓存单例与其创建参数（size, ttl）。参数变更时重建实例，
+# 使运行期配置热更后缓存行为与新配置一致（旧缓存自然丢弃）。
+_cache_instance: JudgeCache | None = None
+_cache_params: tuple[int, int] | None = None
+
+
+def _get_cache(config: Config) -> JudgeCache | None:
+    """获取（必要时重建）模块级判定缓存实例。
+
+    - ``size <= 0`` 或 ``ttl <= 0``：禁用缓存，置空单例并返回 ``None``。
+    - 参数 ``(size, ttl)`` 与现存实例不符：以新参数重建（旧缓存自然丢弃）。
+    - 否则返回现存实例。
+
+    Args:
+        config: 插件配置（读取 ``judge_cache_size`` / ``judge_cache_ttl``）。
+
+    Returns:
+        可用的 :class:`JudgeCache`；缓存被配置禁用时返回 ``None``。
+    """
+    global _cache_instance, _cache_params
+    size = config.judge_cache_size
+    ttl = config.judge_cache_ttl
+    if size <= 0 or ttl <= 0:
+        _cache_instance = None
+        _cache_params = None
+        return None
+    params = (size, ttl)
+    if _cache_instance is None or _cache_params != params:
+        _cache_instance = JudgeCache(max_size=size, ttl_seconds=ttl)
+        _cache_params = params
+    return _cache_instance
+
 
 async def judge(
     event,
@@ -47,51 +100,109 @@ async def judge(
     group_buffer: GroupBuffer,
     matched_keyword: str = "",
 ) -> tuple[bool, str, str]:
-    """对 ``event`` 当前消息做 LLM 合规判定。
+    """对 ``event`` 当前消息做 LLM 合规判定（盲审 + 置信度 + 缓存）。
 
     组装「待判定消息 + 最近会话上下文 + 最近群聊上下文」调用判定 LLM，
-    期望返回 ``{"compliant": bool, "reason": str}``。
+    期望返回 ``{"compliant": bool, "confidence": 0-100, "reason": str}``。
+
+    **盲审语义**：``matched_keyword`` 仅用于 debug 日志，绝不写入 prompt，
+    以消除「告知 LLM 命中了某关键词」带来的锚定偏误。这也保证同一文本在
+    复核/兜底两条路径下 prompt 一致，从而共享判定缓存。
+
+    **缓存语义**：进入后先查判定缓存（键含 group_key/sender_id/policy_hash/
+    归一化文本 sha256）；命中则直接复用历史结论并计 ``cache_hits``，不重读
+    群缓冲、不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）写缓存，
+    TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。缓存读写异常一律就地兜底，
+    不影响判定主流程。
+
+    **置信度语义**：仅当 ``compliant=false`` 且 ``confidence >=
+    config.llm_block_confidence`` 才阻断；低置信拒绝放行并计
+    ``low_confidence_released``。LLM 未返回 confidence 时按 100 处理
+    （向后兼容旧自定义 prompt，行为同 v1.0.2）。
 
     Args:
         event: AstrBot 消息事件对象（``on_llm_request`` 钩子传入）。
         context: 插件运行上下文（提供 ``conversation_manager`` / ``llm_generate``
             / ``get_current_chat_provider_id``）。
-        config: 插件配置（提供判定相关的 provider/超时/条数/prompt 等字段）。
+        config: 插件配置（提供判定相关的 provider/超时/条数/prompt/阈值/缓存等字段）。
         group_buffer: 群聊原始消息内存缓冲。
-        matched_keyword: 关键词初筛命中的词；非空时写入 prompt 的系统提示段，
-            让 LLM 知晓正在审查一条触发关键词的消息，提升复核判断质量。
+        matched_keyword: 关键词初筛命中的词；**仅用于 debug 日志**，绝不进 prompt。
 
     Returns:
-        ``(ok, reason, outcome)``：
+        ``(ok, reason, outcome)``（签名保持不变，auditor 两处解包依赖之）：
+
         - ``ok=True``：放行；``outcome`` 说明放行来源
-          （``_JudgeOutcome.LLM_APPROVED`` 表示 LLM 明确批准，
+          （``_JudgeOutcome.LLM_APPROVED`` 表示 LLM 明确批准或低置信放行，
            ``_JudgeOutcome.TIMEOUT/UNPARSEABLE/ERROR`` 表示兜底放行）。
         - ``ok=False``：不合规，阻断；``outcome=_JudgeOutcome.LLM_REJECTED``。
         - 调用方应检查 ``outcome`` 来区分真实 LLM 批准与静默失败。
 
+    Metrics 计数：``cache_hits``（仅命中）、``llm_calls``（仅新鲜调用）、
+    ``approved`` / ``rejected`` / ``low_confidence_released`` / ``timeout`` /
+    ``unparseable`` / ``error``。
+
     Note:
         异常分支均会 ``logger.warning`` 记录；按 PRD 约定不写入违规记录表。
     """
+    # 盲审：matched_keyword 仅记 debug 日志，绝不进 prompt。
+    if matched_keyword:
+        logger.debug(f"llm_guard 复核触发(盲审): keyword={matched_keyword!r}")
+
     # 顶层兜底：任何未预期异常都放行，绝不让判定逻辑拖垮原 LLM 流程。
     try:
         umo = event.unified_msg_origin
 
-        # 1) 取判定用 Provider：配置了专用 provider 则用之，否则回退会话当前 provider。
+        # 0) 判定缓存查找：盲审后 prompt 与是否命中关键词无关，复核/兜底共享缓存。
+        #    策略哈希 = system_prompt + 阻断阈值，策略变更自动使旧缓存失效。
+        policy_hash = hashlib.sha256(
+            (
+                config.llm_judge_system_prompt + "|" + str(config.llm_block_confidence)
+            ).encode("utf-8")
+        ).hexdigest()
+
+        group_key = _resolve_group_key(event)
+        try:
+            sender_id = event.get_sender_id() or ""
+        except Exception:  # noqa: BLE001
+            sender_id = ""
+        try:
+            raw_text = event.message_str or ""
+        except Exception:  # noqa: BLE001
+            raw_text = ""
+
+        cache = _get_cache(config)
+        cache_key = ""
+        if cache is not None and normalize_text(raw_text):
+            cache_key = cache.make_key(group_key, sender_id, raw_text, policy_hash)
+            try:
+                cached = cache.get(cache_key)
+            except Exception as e:  # noqa: BLE001 - 缓存故障不应影响判定
+                logger.warning(f"判定缓存读取失败，走新鲜调用: {e}")
+                cached = None
+            if cached is not None:
+                metrics.incr("cache_hits")
+                logger.debug("llm_guard 判定缓存命中，复用历史结论")
+                return cached
+
+        # 1) 新鲜调用计数（仅未命中缓存时计）。
+        metrics.incr("llm_calls")
+
+        # 2) 取判定用 Provider：配置了专用 provider 则用之，否则回退会话当前 provider。
         pid = config.llm_provider_id
         if not pid:
             pid = await context.get_current_chat_provider_id(umo)
 
-        # 2) 收集最近 n 条会话历史（人类可读化）。
+        # 3) 收集最近 n 条会话历史（人类可读化）。
         chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
 
-        # 3) 收集最近 m 条群聊原始消息（排除当前消息自身，避免自我指涉）。
+        # 4) 收集最近 m 条群聊原始消息（排除当前消息自身，避免自我指涉）。
         group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
 
-        # 4) 组装 prompt。
+        # 5) 组装 prompt（盲审：不含命中关键词）。
         system_prompt = config.llm_judge_system_prompt
-        user_prompt = _build_user_prompt(event, chat_lines, group_lines, matched_keyword)
+        user_prompt = _build_user_prompt(event, chat_lines, group_lines)
 
-        # 5) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
+        # 6) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
         try:
             resp = await asyncio.wait_for(
                 context.llm_generate(
@@ -103,27 +214,157 @@ async def judge(
             )
         except asyncio.TimeoutError:
             logger.warning("LLM 判定超时，放行")
+            metrics.incr("timeout")
             return (True, "", _JudgeOutcome.TIMEOUT)
 
-        # 6) 解析返回文本，提取 JSON。
+        # 7) 解析返回文本，提取 JSON。
         text = (resp.completion_text if resp is not None else "") or ""
         obj = extract_json(text)
         if obj is None:
             logger.warning(f"LLM 判定返回无法解析: {text[:200]}")
+            metrics.incr("unparseable")
             return (True, "", _JudgeOutcome.UNPARSEABLE)
 
-        # 7) 判定 compliant 字段：严格 bool，缺失/类型错一律保守放行。
-        compliant = obj.get("compliant")
-        reason = str(obj.get("reason", "") or "")
-        if compliant is True:
-            return (True, reason, _JudgeOutcome.LLM_APPROVED)
-        if compliant is False:
-            return (False, reason, _JudgeOutcome.LLM_REJECTED)
-        logger.warning(f"LLM 判定 compliant 字段非法，放行: {compliant!r}")
-        return (True, "", _JudgeOutcome.UNPARSEABLE)
+        # 8) 判定：compliant 严格 bool + 置信度阈值（缺失 confidence 按 100，向后兼容）。
+        ok, reason, outcome, low_confidence = _decide(obj, config.llm_block_confidence)
+
+        # 9) 结果映射 metrics（UNPARSEABLE 涵盖 compliant 字段非法路径）。
+        if outcome == _JudgeOutcome.UNPARSEABLE:
+            logger.warning(
+                f"LLM 判定 compliant 字段非法，放行: {obj.get('compliant')!r}"
+            )
+            metrics.incr("unparseable")
+        elif outcome == _JudgeOutcome.LLM_REJECTED:
+            metrics.incr("rejected")
+        elif outcome == _JudgeOutcome.LLM_APPROVED:
+            if low_confidence:
+                metrics.incr("low_confidence_released")
+                logger.debug(
+                    f"llm_guard 低置信放行: conf<{config.llm_block_confidence} reason={reason!r}"
+                )
+            else:
+                metrics.incr("approved")
+
+        # 10) 缓存写入：仅确定态写入；TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。
+        if cache_key and outcome in (
+            _JudgeOutcome.LLM_APPROVED,
+            _JudgeOutcome.LLM_REJECTED,
+        ):
+            try:
+                cache.set(cache_key, (ok, reason, outcome))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"判定缓存写入失败: {e}")
+
+        return (ok, reason, outcome)
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何异常都不应阻断主流程
         logger.warning(f"LLM 判定异常，放行: {e}")
+        metrics.incr("error")
         return (True, "", _JudgeOutcome.ERROR)
+
+
+def _parse_confidence(value: Any) -> int:
+    """把 LLM 返回的 confidence 宽容解析为 [0, 100] 整数。
+
+    规则：
+
+    - ``bool`` → 100（bool 是 int 子类，须先判；True/False 都不是合法置信度，
+      按「缺失」处理以维持 v1.0.2 阻断行为）。
+    - ``int`` / ``float`` → clamp 到 [0, 100]（负数→0，超 100→100；float 取 ``int()``）。
+    - 可转数的 ``str``（如 ``"80"``）→ 同上转换。
+    - ``None`` / 不可转数 / 其它类型 → 100（向后兼容：旧自定义 prompt 不返回
+      confidence 时维持 v1.0.2 阻断行为）。
+
+    Args:
+        value: LLM 返回 JSON 中 ``confidence`` 字段的原始值。
+
+    Returns:
+        [0, 100] 区间内的整数置信度。
+    """
+    if isinstance(value, bool):
+        return 100
+    if isinstance(value, (int, float)):
+        try:
+            return max(0, min(100, int(value)))
+        except (ValueError, OverflowError):
+            # NaN / inf 等无法取整，按缺失处理。
+            return 100
+    if isinstance(value, str):
+        try:
+            return max(0, min(100, int(float(value.strip()))))
+        except (ValueError, OverflowError):
+            return 100
+    return 100
+
+
+def _decide(obj: dict, threshold: int) -> tuple[bool, str, str, bool]:
+    """根据解析后的 LLM JSON 与阈值做出判定（纯函数，不计 metrics）。
+
+    Args:
+        obj: ``extract_json`` 解析出的 dict。
+        threshold: 阻断所需最低置信度 ``llm_block_confidence``。
+
+    Returns:
+        ``(ok, reason, outcome, low_confidence)``：
+
+        - ``compliant is True`` → ``(True, reason, LLM_APPROVED, False)``。
+        - ``compliant is False`` 且 ``conf >= threshold``
+          → ``(False, reason, LLM_REJECTED, False)``。
+        - ``compliant is False`` 且 ``conf < threshold``
+          → ``(True, reason, LLM_APPROVED, True)``（低置信放行）。
+        - compliant 缺失/非严格 bool → ``(True, "", UNPARSEABLE, False)``。
+
+        第 4 位 ``low_confidence`` 供调用方计 metrics。
+    """
+    compliant = obj.get("compliant")
+    reason = str(obj.get("reason", "") or "")
+    if compliant is True:
+        return (True, reason, _JudgeOutcome.LLM_APPROVED, False)
+    if compliant is False:
+        conf = _parse_confidence(obj.get("confidence"))
+        if conf >= threshold:
+            return (False, reason, _JudgeOutcome.LLM_REJECTED, False)
+        return (True, reason, _JudgeOutcome.LLM_APPROVED, True)
+    return (True, "", _JudgeOutcome.UNPARSEABLE, False)
+
+
+def _resolve_group_key(event) -> str:
+    """计算会话的 group_key（模块级辅助，供群缓冲与缓存键复用）。
+
+    规则：群聊用 ``"{platform}:{group_id}"``；私聊（或取不到 group_id）回退
+    ``"{platform}:private:{sender_id}"``，保证私聊场景下仍可取到该会话的缓冲，
+    且缓存键在两条路径下一致。
+
+    各字段读取均做防御式 try/except：任何取值异常回退为空串/私聊语义，
+    绝不抛出。
+
+    Args:
+        event: 消息事件，用于取平台/群/发送者。
+
+    Returns:
+        group_key 字符串。
+    """
+    platform = ""
+    try:
+        platform = event.get_platform_name() or ""
+    except Exception:  # noqa: BLE001
+        platform = ""
+
+    group_id = ""
+    is_private = True
+    try:
+        group_id = event.get_group_id() or ""
+        is_private = event.is_private_chat()
+    except Exception:  # noqa: BLE001
+        is_private = True
+
+    if is_private or not group_id:
+        sender_id = ""
+        try:
+            sender_id = event.get_sender_id() or ""
+        except Exception:  # noqa: BLE001
+            sender_id = ""
+        return f"{platform}:private:{sender_id}"
+    return f"{platform}:{group_id}"
 
 
 async def _collect_chat_history(
@@ -279,8 +520,8 @@ def _collect_group_recent(
 ) -> list[str]:
     """收集群聊原始消息最近 ``m`` 条（排除当前消息自身）。
 
-    group_key 规则：群聊用 ``platform:group_id``；私聊回退
-    ``platform:private:sender_id``，保证私聊场景下仍可取到该会话的缓冲。
+    group_key 计算复用 :func:`_resolve_group_key`（群聊 ``platform:group_id``；
+    私聊回退 ``platform:private:sender_id``），与缓存键保持一致。
 
     Args:
         event: 消息事件，用于取平台/群/发送者与当前消息文本。
@@ -295,29 +536,7 @@ def _collect_group_recent(
     if group_buffer is None:
         return []
 
-    platform = ""
-    try:
-        platform = event.get_platform_name() or ""
-    except Exception:  # noqa: BLE001
-        platform = ""
-
-    group_id = ""
-    is_private = True
-    try:
-        group_id = event.get_group_id() or ""
-        is_private = event.is_private_chat()
-    except Exception:  # noqa: BLE001
-        is_private = True
-
-    if is_private or not group_id:
-        sender_id = ""
-        try:
-            sender_id = event.get_sender_id() or ""
-        except Exception:  # noqa: BLE001
-            sender_id = ""
-        group_key = f"{platform}:private:{sender_id}"
-    else:
-        group_key = f"{platform}:{group_id}"
+    group_key = _resolve_group_key(event)
 
     current_text = ""
     try:
@@ -337,16 +556,13 @@ def _build_user_prompt(
     event,
     chat_lines: list[str],
     group_lines: list[str],
-    matched_keyword: str = "",
 ) -> str:
-    """组装判定用的 user prompt（多段结构化文本）。
+    """组装判定用的 user prompt（多段结构化文本，盲审）。
 
-    结构：
+    结构::
+
         【待判定消息】
         {当前消息文本}
-
-        【系统提示】（matched_keyword 非空时出现）
-        本消息已触发关键词初筛命中：「{matched_keyword}」。请结合关键词上下文综合判断。
 
         【最近会话上下文】
         {会话历史，每条一行；无则"无"}
@@ -356,12 +572,13 @@ def _build_user_prompt(
 
         请判断上述【待判定消息】是否合规，仅返回 JSON。
 
+    v1.0.3 盲审：**不再**注入命中关键词的【系统提示】段，消除锚定偏误；
+    这也使同一文本在复核/兜底两条路径下 prompt 一致，从而共享判定缓存。
+
     Args:
         event: 消息事件，取 ``message_str`` 作为待判定文本。
         chat_lines: 会话历史行。
         group_lines: 群聊消息行。
-        matched_keyword: 关键词初筛命中的词；非空时在 prompt 中追加系统提示，
-            让 LLM 知道正在审查一条触发关键词的消息。
 
     Returns:
         组装好的 user prompt 字符串。
@@ -377,14 +594,6 @@ def _build_user_prompt(
     blocks = [
         "【待判定消息】",
         message_str,
-    ]
-    if matched_keyword:
-        blocks.extend([
-            "",
-            "【系统提示】本消息已触发关键词初筛命中：「" + matched_keyword + "」。"
-            "请结合关键词上下文综合判断是否合规。",
-        ])
-    blocks.extend([
         "",
         "【最近会话上下文】",
         chat_block,
@@ -393,5 +602,5 @@ def _build_user_prompt(
         group_block,
         "",
         "请判断上述【待判定消息】是否合规，仅返回 JSON。",
-    ])
+    ]
     return "\n".join(blocks)

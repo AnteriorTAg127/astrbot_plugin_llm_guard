@@ -4,12 +4,15 @@
 
 ## 功能
 
-- **关键词初筛**：支持子串包含和正则匹配，命中即阻断 LLM 调用
-- **LLM 兜底判定**：携带会话历史和群聊上下文，交 LLM 二次审查
+- **关键词初筛**：支持子串包含和正则匹配，命中即阻断 LLM 调用；纯 ASCII 关键词默认按整词匹配（词边界，可配置），避免子串误判
+- **关键词命中后 LLM 复核**（可开关）：命中关键词后交 LLM 盲审复核（不告知命中词，消除锚定偏误，返回置信度），合规或低置信放行、不合规且置信度达阈值才阻断
+- **LLM 兜底判定**（默认关闭）：未命中关键词的消息可选交 LLM 结合会话历史与群聊上下文二次审查
+- **判定缓存**：LRU + TTL 缓存判定结果，重复/刷屏消息直接复用，降低 LLM 调用率
 - **群聊上下文收集**：自动维护群聊消息环形缓冲，供 LLM 判定参考
+- **metrics 可观测**：LLM 调用率、缓存命中率等进程级统计，`/llm_guard status` 与 Web 面板概览条均可查看
 - **词库批量导入**：将 .txt 词库文件放入 wordlists/ 目录，在 Web 面板预览冲突（逐词标记 new/exists/conflict）、逐词选择跳过或覆盖、一键导入
 - **管理员指令**：`/llm_guard` 指令组（status/on/off/judge/kw/reload）
-- **Web 管理面板**：四 Tab（违规记录 / 关键词管理 / 配置 / 关键词导入），关键词管理支持搜索、排序、批量删除、JSON 导出
+- **Web 管理面板**：四 Tab（违规记录 / 关键词管理 / 配置 / 关键词导入），关键词管理支持搜索、排序、批量删除、JSON 导出；违规记录支持按群筛选与 `keyword_llm` 归因展示
 
 ## 安装
 
@@ -24,10 +27,10 @@ git clone https://github.com/AnteriorTAg127/astrbot_plugin_llm_guard.git
 | 指令 | 参数 | 说明 |
 |------|-----|------|
 | `/llm_guard` | 无 | 显示子指令帮助 |
-| `/llm_guard status` | 无 | 查看当前开关/条数配置与近 24h 违规计数 |
+| `/llm_guard status` | 无 | 查看当前开关/条数配置、判定缓存与统计（LLM 调用率/缓存命中率等） |
 | `/llm_guard on` | 无 | 开启审查 |
 | `/llm_guard off` | 无 | 关闭审查 |
-| `/llm_guard judge on/off` | 无 | 切换 LLM 兜底判定开关 |
+| `/llm_guard judge on/off` | 无 | 切换关键词命中后 LLM 复核开关 |
 | `/llm_guard kw list` | 无 | 列出当前关键词 |
 | `/llm_guard kw add <word>` | word | 添加关键词（`/.../` 视为正则） |
 | `/llm_guard kw del <word>` | word | 删除关键词 |
@@ -48,6 +51,16 @@ git clone https://github.com/AnteriorTAg127/astrbot_plugin_llm_guard.git
 详见 `开发/` 目录下的设计文档。
 
 ## 版本
+
+### v1.0.3
+- 新增：判定缓存（LRU+TTL+策略哈希失效），重复/刷屏消息复用判定，降低 LLM 调用率
+- 新增：置信度阈值 `llm_block_confidence`（默认 75）与盲审新 prompt（存疑放行、few-shot），存量默认 prompt 一次性自动迁移
+- 新增：关键词词边界匹配 `keyword_word_boundary`（默认开，仅纯 ASCII 词），消除子串误判
+- 新增：进程级 metrics 与 `GET /metrics` 端点，status 指令/Web 面板展示 LLM 调用率与缓存命中率
+- 新增：`keyword_llm` 归因（关键词命中 + LLM 复核拒绝），前端同步徽章/筛选/详情
+- 修改：双开关拆分——`llm_judge_enabled` 收窄为关键词复核；新增 `llm_fallback_enabled`（默认关）管未命中兜底，默认不再全量走 LLM
+- 修改：盲审复核 prompt 不再告知命中关键词
+- 修复：统计口径排除 `keyword_cleared` 放行记录；空文本/纯附件消息短路放行
 
 ### v1.0.2
 - 新增：词库文件批量导入（wordlists/ 目录 + 关键词导入 Tab），支持预览冲突、逐词选择跳过/覆盖、一键导入

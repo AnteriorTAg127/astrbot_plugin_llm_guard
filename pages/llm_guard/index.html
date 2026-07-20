@@ -201,6 +201,34 @@
       color: var(--text-2);
     }
 
+    /* ── Metrics 概览条 ── */
+    .metrics-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 6px 12px;
+      margin-bottom: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--primary);
+      border-radius: 4px;
+      font-size: 12px;
+      color: var(--text-2);
+      animation: fadeIn 0.2s ease;
+    }
+    .metrics-bar .metric-item {
+      white-space: nowrap;
+    }
+    .metrics-bar .metric-item b {
+      margin-left: 3px;
+      color: var(--text);
+      font-weight: 700;
+    }
+    .metrics-bar .metric-sep {
+      color: var(--border);
+    }
+
     /* ── 按钮 ── */
     .btn {
       display: inline-flex;
@@ -294,6 +322,13 @@
     .toggle-label {
       font-size: 13px;
     }
+    .toggle-label .toggle-hint {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--text-2);
+      line-height: 1.4;
+      margin-top: 1px;
+    }
 
     /* ── 数据表格 ── */
     .table-wrap {
@@ -385,6 +420,10 @@
     .badge-type-llm {
       background: rgba(168, 85, 247, 0.12);
       color: #a855f7;
+    }
+    .badge-type-keyword-llm {
+      background: rgba(234, 88, 12, 0.14);
+      color: #ea580c;
     }
     .badge-new {
       background: rgba(16, 185, 129, 0.15);
@@ -621,6 +660,15 @@
       }
     }
 
+    @keyframes fadeIn {
+      from {
+        opacity: 0;
+      }
+      to {
+        opacity: 1;
+      }
+    }
+
     /* ── 配置分组 ── */
     .config-section {
       border: 1px solid var(--border);
@@ -688,6 +736,7 @@
           <select id="filter-reason" class="form-select">
             <option value="">全部</option>
             <option value="keyword">关键词 keyword</option>
+            <option value="keyword_llm">关键词+LLM keyword_llm</option>
             <option value="llm">LLM 判定 llm</option>
             <option value="keyword_cleared">关键词→LLM放行 keyword_cleared</option>
           </select>
@@ -710,6 +759,17 @@
         </div>
         <button class="btn btn-primary" id="btn-search">查询</button>
         <button class="btn" id="btn-reset-filter">重置</button>
+      </div>
+
+      <!-- Metrics 概览条：刷新记录时顺带 GET metrics，失败自动隐藏，不影响主功能 -->
+      <div class="metrics-bar" id="metrics-bar" style="display: none">
+        <span class="metric-item">LLM 调用率<b id="m-llm-rate">—</b></span>
+        <span class="metric-sep">·</span>
+        <span class="metric-item">缓存命中率<b id="m-cache-rate">—</b></span>
+        <span class="metric-sep">·</span>
+        <span class="metric-item">新鲜调用<b id="m-llm-calls">—</b></span>
+        <span class="metric-sep">·</span>
+        <span class="metric-item">缓存命中<b id="m-cache-hits">—</b></span>
       </div>
 
       <!-- 加载中 / 空状态 -->
@@ -842,10 +902,30 @@
           </div>
           <div class="toggle-row">
             <label class="toggle">
+              <input type="checkbox" data-cfg="keyword_word_boundary" />
+              <span class="slider"></span>
+            </label>
+            <div class="toggle-label">
+              <div>英文关键词整词匹配（keyword_word_boundary）</div>
+              <div class="toggle-hint">开启后纯英文关键词按整词边界匹配（ass 不命中 class），中文不受影响</div>
+            </div>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
               <input type="checkbox" data-cfg="llm_judge_enabled" />
               <span class="slider"></span>
             </label>
-            <span class="toggle-label">LLM 兜底判定开关（llm_judge_enabled）</span>
+            <span class="toggle-label">关键词命中后 LLM 复核（llm_judge_enabled）</span>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle">
+              <input type="checkbox" data-cfg="llm_fallback_enabled" />
+              <span class="slider"></span>
+            </label>
+            <div class="toggle-label">
+              <div>LLM 全量兜底（llm_fallback_enabled）</div>
+              <div class="toggle-hint">关闭（默认）时关键词未命中的消息不调 LLM；开启后每条消息都会 LLM 判定，调用量大幅增加</div>
+            </div>
           </div>
           <div class="toggle-row">
             <label class="toggle">
@@ -952,6 +1032,50 @@
               class="form-textarea lg"
               data-cfg="llm_judge_system_prompt"
             ></textarea>
+          </div>
+          <div class="inline-inputs">
+            <div class="form-group">
+              <label class="form-label" for="cfg-llm_block_confidence"
+                >LLM 阻断置信度阈值</label
+              >
+              <div class="form-hint">判定不合规且置信度≥该值才拦截，低于则放行（降低误判）</div>
+              <input
+                id="cfg-llm_block_confidence"
+                class="form-input"
+                type="number"
+                min="0"
+                max="100"
+                data-cfg="llm_block_confidence"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-judge_cache_ttl"
+                >判定缓存有效期（秒）</label
+              >
+              <div class="form-hint">相同消息复用上次判定，0=禁用</div>
+              <input
+                id="cfg-judge_cache_ttl"
+                class="form-input"
+                type="number"
+                min="0"
+                max="3600"
+                data-cfg="judge_cache_ttl"
+              />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-judge_cache_size"
+                >判定缓存容量</label
+              >
+              <div class="form-hint">缓存条数上限，0=禁用</div>
+              <input
+                id="cfg-judge_cache_size"
+                class="form-input"
+                type="number"
+                min="0"
+                max="100000"
+                data-cfg="judge_cache_size"
+              />
+            </div>
           </div>
         </div>
 
@@ -1283,6 +1407,8 @@
       // 加载违规记录列表
       async function loadRecords() {
         recordsState.loading = true;
+        // 刷新记录时顺带拉取运行指标（fire-and-forget，失败自行降级）
+        loadMetrics();
         $("#records-loading").style.display = "block";
         $("#records-empty").style.display = "none";
         $("#records-table-wrap").style.display = "none";
@@ -1314,6 +1440,29 @@
         }
       }
 
+      // 加载运行指标（GET metrics）：轻量概览，失败则隐藏指标条，
+      // 不弹错、不影响记录列表主功能。
+      // data: {计数器..., started_at, uptime_seconds, ratios:{llm_call_rate, cache_hit_rate}}
+      async function loadMetrics() {
+        const bar = $("#metrics-bar");
+        try {
+          const data = await bridge.apiGet("metrics");
+          const ratios = (data && data.ratios) || {};
+          // 比率为 0-1 小数，乘 100 展示；字段缺失显示 "—"
+          const pct = (v) =>
+            typeof v === "number" && isFinite(v) ? (v * 100).toFixed(1) + "%" : "—";
+          const num = (v) =>
+            typeof v === "number" && isFinite(v) ? String(v) : "—";
+          $("#m-llm-rate").textContent = pct(ratios.llm_call_rate);
+          $("#m-cache-rate").textContent = pct(ratios.cache_hit_rate);
+          $("#m-llm-calls").textContent = num(data ? data.llm_calls : undefined);
+          $("#m-cache-hits").textContent = num(data ? data.cache_hits : undefined);
+          bar.style.display = "flex";
+        } catch (_e) {
+          bar.style.display = "none";
+        }
+      }
+
       // 渲染记录表格
       function renderRecords(rows) {
         const tbody = $("#records-tbody");
@@ -1324,11 +1473,22 @@
           tr.className = "row-data";
           tr.dataset.rid = row.id;
 
-          // 原因显示：keyword 显示命中词，llm 显示理由，keyword_cleared 显示命中词+LLM理由
+          // 原因显示：keyword 显示命中词，keyword_llm 显示命中词+复核理由，
+          // llm 显示理由，keyword_cleared 显示命中词+LLM理由
           let reasonHtml;
           let typeBadge;
           if (row.reason_type === "keyword") {
             typeBadge = '<span class="badge badge-type-keyword">关键词</span>';
+            let kwPart = escapeHtml(row.matched_keyword || "(未记录命中词)");
+            if (row.llm_reason) {
+              kwPart +=
+                "<span style='color:var(--text-2);margin-left:6px'>" +
+                escapeHtml(row.llm_reason) +
+                "</span>";
+            }
+            reasonHtml = typeBadge + " " + kwPart;
+          } else if (row.reason_type === "keyword_llm") {
+            typeBadge = '<span class="badge badge-type-keyword-llm">关键词+LLM</span>';
             let kwPart = escapeHtml(row.matched_keyword || "(未记录命中词)");
             if (row.llm_reason) {
               kwPart +=
@@ -1445,6 +1605,12 @@
               "<div class='detail-raw'>" + escapeHtml(row.llm_reason) + "</div>";
           }
           reasonDetail = html;
+        } else if (row.reason_type === "keyword_llm") {
+          reasonDetail =
+            "<div class='detail-section-title'>命中关键词</div>" +
+            "<div class='detail-raw'>" + escapeHtml(row.matched_keyword || "(空)") + "</div>" +
+            "<div style='margin-top:6px' class='detail-section-title'>LLM 复核理由（复核确认违规后阻断）</div>" +
+            "<div class='detail-raw'>" + escapeHtml(row.llm_reason || "(空)") + "</div>";
         } else if (row.reason_type === "llm") {
           reasonDetail =
             "<div class='detail-section-title'>LLM 判定理由</div>" +
@@ -1781,7 +1947,7 @@
           $("#config-loading").style.display = "block";
           $("#config-form").style.display = "none";
           const data = await bridge.apiGet("config");
-          // data: {15 keys}
+          // data: {20 keys}
           renderConfig(data || {});
           $("#config-loading").style.display = "none";
           $("#config-form").style.display = "block";

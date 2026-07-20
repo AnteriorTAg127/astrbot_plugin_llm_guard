@@ -5,6 +5,7 @@
 - 违规记录：分页列表 / 群统计 / 24h 计数 / 详情 / 状态变更 / 删除
 - 关键词：列表 / 新增（自动重载匹配器） / 删除（自动重载匹配器）
 - 配置：读取全部 / 部分更新（仅允许白名单内 key，落盘）
+- 指标：运行计数器快照（只读，无 PII）
 
 约定：
 - 所有端点统一返回 ``{"code": 0, "data": ..., "msg": "ok"}``；
@@ -26,12 +27,14 @@ from quart import jsonify, request
 from astrbot.api import logger
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
+from .config import Config
+from .metrics import metrics
 from .utils import parse_keyword_input
 
 __all__ = ["register_routes", "ALLOWED_CONFIG_KEYS"]
 
 
-# 允许通过 POST /config 修改的配置 key 集合，与 _conf_schema.json 的 15 项一一对应。
+# 允许通过 POST /config 修改的配置 key 集合，与 _conf_schema.json 的 20 项一一对应。
 ALLOWED_CONFIG_KEYS: set[str] = {
     "enabled",
     "audit_group_only",
@@ -39,6 +42,12 @@ ALLOWED_CONFIG_KEYS: set[str] = {
     "whitelist_users",
     "keyword_block_enabled",
     "llm_judge_enabled",
+    # v1.0.3 新增 5 项：双开关拆分 / 置信度阈值 / 判定缓存 / 关键词词边界。
+    "llm_fallback_enabled",
+    "llm_block_confidence",
+    "judge_cache_ttl",
+    "judge_cache_size",
+    "keyword_word_boundary",
     "recent_chat_n",
     "recent_group_m",
     "llm_provider_id",
@@ -59,6 +68,11 @@ _CONFIG_KEY_TYPES: dict[str, type] = {
     "whitelist_users": list,
     "keyword_block_enabled": bool,
     "llm_judge_enabled": bool,
+    "llm_fallback_enabled": bool,
+    "llm_block_confidence": int,
+    "judge_cache_ttl": int,
+    "judge_cache_size": int,
+    "keyword_word_boundary": bool,
     "recent_chat_n": int,
     "recent_group_m": int,
     "llm_provider_id": str,
@@ -139,12 +153,15 @@ async def _reload_matcher(plugin: Any) -> None:
 
     不依赖 plugin 上任何私有方法：直接 ``list_keywords()`` 取 ``[(id, word, is_regex)]``，
     组装为 ``[(word, bool(is_regex))]`` 后调用 ``plugin.matcher.reload(...)``。
+    词边界策略经 ``Config.from_config(plugin.config)`` 宽容读取（与 main.py 一致），
+    以 ``word_boundary`` 传入 reload，使配置变更即时作用于匹配策略。
     任何环节异常仅告警，不阻断 HTTP 响应（增删本身已落库）。
     """
     try:
+        cfg = Config.from_config(plugin.config)
         kws = await plugin.storage.list_keywords()
         pairs = [(word, bool(is_regex)) for _id, word, is_regex in kws]
-        plugin.matcher.reload(pairs)
+        plugin.matcher.reload(pairs, word_boundary=cfg.keyword_word_boundary)
         logger.info(f"llm_guard 关键词热重载完成，共 {len(pairs)} 项")
     except Exception as e:  # noqa: BLE001 - 重载失败不应影响已落库的增删结果
         logger.warning(f"llm_guard 关键词热重载失败: {e}")
@@ -313,7 +330,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return jsonify({"code": 1, "msg": str(e)})
 
     async def _config_get() -> Any:
-        """GET config — 读取全部 15 项配置。"""
+        """GET config — 读取全部 20 项配置。"""
         try:
             cfg = plugin.config
             data = {key: cfg.get(key) for key in ALLOWED_CONFIG_KEYS}
@@ -347,6 +364,11 @@ def register_routes(context: Any, plugin: Any) -> None:
                 cfg[key] = value
             cfg.save_config()
 
+            # 词边界开关本次有变更：即时重建匹配器使新策略生效。
+            # _reload_matcher 内部已兜底异常（仅 logger.warning），失败不影响配置保存的成功响应。
+            if "keyword_word_boundary" in coerced:
+                await _reload_matcher(plugin)
+
             msg = "ok"
             if unknown:
                 msg = f"已忽略未知字段: {', '.join(unknown)}"
@@ -358,6 +380,21 @@ def register_routes(context: Any, plugin: Any) -> None:
             return jsonify({"code": 1, "msg": str(e)})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /config POST 异常: {e}")
+            return jsonify({"code": 1, "msg": str(e)})
+
+    # ------------------------------------------------------------------
+    # 可观测性指标（v1.0.3）
+    # ------------------------------------------------------------------
+    async def _metrics() -> Any:
+        """GET metrics — 进程级运行计数器快照（只读）。
+
+        返回 ``metrics.snapshot()``：各路径计数 + started_at/uptime_seconds/ratios。
+        只含计数器与派生比率，**不含任何 raw_text/PII**。
+        """
+        try:
+            return jsonify({"code": 0, "data": metrics.snapshot(), "msg": "ok"})
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"llm_guard web /metrics 异常: {e}")
             return jsonify({"code": 1, "msg": str(e)})
 
     # ------------------------------------------------------------------
@@ -538,7 +575,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             logger.warning(f"llm_guard web /wordlists/import 异常: {e}")
             return jsonify({"code": 1, "msg": str(e)})
 
-    # 依次注册全部 13 个端点。
+    # 依次注册全部 14 个端点。
     context.register_web_api(f"{PREFIX}/records", _records, ["GET"], "违规记录分页列表")
     context.register_web_api(
         f"{PREFIX}/records/stats", _records_stats, ["GET"], "违规记录统计"
@@ -561,6 +598,7 @@ def register_routes(context: Any, plugin: Any) -> None:
     )
     context.register_web_api(f"{PREFIX}/config", _config_get, ["GET"], "读取插件配置")
     context.register_web_api(f"{PREFIX}/config", _config_post, ["POST"], "更新插件配置")
+    context.register_web_api(f"{PREFIX}/metrics", _metrics, ["GET"], "运行指标快照")
     context.register_web_api(
         f"{PREFIX}/wordlists/files", _wordlists_files, ["GET"], "词库文件列表"
     )
@@ -576,4 +614,4 @@ def register_routes(context: Any, plugin: Any) -> None:
         ["POST"],
         "执行词库批量导入",
     )
-    logger.info("llm_guard Web API 已注册（13 个端点）")
+    logger.info("llm_guard Web API 已注册（14 个端点）")

@@ -202,7 +202,7 @@ class Storage:
             page_size: 每页条数。
             group_id: 仅查该群（精确匹配）。
             status: 状态过滤（pending/handled/false_positive/confirmed 等）。
-            reason_type: 原因类型（keyword/llm）。
+            reason_type: 原因类型（keyword/keyword_llm/keyword_cleared/llm）。
             start_ts: 起始毫秒时间戳（含，>=）。
             end_ts: 截止毫秒时间戳（含，<=）。
 
@@ -359,6 +359,10 @@ class Storage:
     async def count_recent(self, hours: int = 24, now_ts: int | None = None) -> int:
         """统计近 N 小时的违规记录总数。
 
+        统计口径（v1.0.3）：仅计入真正的阻断记录（``keyword`` / ``keyword_llm`` /
+        ``llm``），排除 ``reason_type='keyword_cleared'`` 的复核放行记录
+        （放行不算违规，避免统计虚高）。
+
         Args:
             hours: 统计窗口小时数。
             now_ts: 当前毫秒时间戳，None 则内部取。
@@ -366,7 +370,10 @@ class Storage:
         if now_ts is None:
             now_ts = int(time.time() * 1000)
         cutoff = now_ts - hours * 3600000
-        sql = "SELECT COUNT(*) FROM violation_records WHERE created_at >= ?"
+        sql = (
+            "SELECT COUNT(*) FROM violation_records "
+            "WHERE created_at >= ? AND reason_type != 'keyword_cleared'"
+        )
 
         def _do() -> int:
             conn = self._connect()
@@ -383,10 +390,15 @@ class Storage:
         return await asyncio.to_thread(_do)
 
     async def group_stats(self) -> list[dict[str, Any]]:
-        """按群聚合统计违规数，返回每个非空 group_id 的计数，按计数降序。"""
+        """按群聚合统计违规数，返回每个非空 group_id 的计数，按计数降序。
+
+        统计口径（v1.0.3）：与 :meth:`count_recent` 一致，排除
+        ``reason_type='keyword_cleared'`` 的复核放行记录（放行不算违规）。
+        """
         sql = (
             "SELECT group_id, COUNT(*) AS c FROM violation_records "
-            "WHERE group_id != '' GROUP BY group_id ORDER BY c DESC"
+            "WHERE group_id != '' AND reason_type != 'keyword_cleared' "
+            "GROUP BY group_id ORDER BY c DESC"
         )
 
         def _do() -> list[dict[str, Any]]:

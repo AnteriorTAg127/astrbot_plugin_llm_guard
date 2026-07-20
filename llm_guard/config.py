@@ -1,6 +1,6 @@
 """配置包装模块。
 
-提供 ``Config`` dataclass：对 ``_conf_schema.json`` 中定义的 15 项配置做轻量封装。
+提供 ``Config`` dataclass：对 ``_conf_schema.json`` 中定义的 20 项配置做轻量封装。
 ``from_config`` 从 AstrBotConfig（dict-like）读取并做类型宽容转换，确保业务层
 拿到的始终是合法类型，避免因用户在 Web 面板误填类型而触发运行时异常。
 
@@ -12,14 +12,50 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["Config"]
+__all__ = [
+    "Config",
+    "DEFAULT_LLM_JUDGE_SYSTEM_PROMPT",
+    "LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT",
+]
 
-# 判定用 system prompt 默认值，与 _conf_schema.json 中 llm_judge_system_prompt.default 完全一致。
-_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT = (
+# 旧版（v1.0.2 及以前）判定用 system prompt 默认值，保留原样不做任何改动。
+# 仅供 main.py 在 initialize 时做存量迁移比对：仅当用户保存的 prompt 精确等于
+# 该旧默认串时，才将其替换为新默认串（从而不误伤任何自定义 prompt）。
+LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT = (
     "你是一个内容合规审核助手。请判断用户消息在给定聊天上下文中是否合规。\n"
     "判断标准：是否含有违法违规、人身攻击、色情低俗、暴力恐怖、政治敏感、广告刷屏等不适宜内容由机器人回复的内容。\n"
     '仅返回 JSON：{"compliant": true/false, "reason": "简短中文理由"}，不要输出其他内容。'
 )
+
+# 判定用 system prompt 新默认值（v1.0.3）：盲审去锚定 + 返回 confidence + 存疑放行 + few-shot，
+# 与 _conf_schema.json 中 llm_judge_system_prompt.default 逐字一致（两处须同步修改）。
+DEFAULT_LLM_JUDGE_SYSTEM_PROMPT = """你是一个严谨的群聊内容合规审核器。你的唯一任务：判断【待判定消息】本身是否属于“必须由机器人拦截的违规内容”。
+
+# 判定原则（务必遵守）
+1. 只审【待判定消息】本身的文字。会话与群聊上下文仅用于帮助理解语义（判断是玩笑、游戏术语、引用还是真实恶意），不得仅因上下文出现过敏感话题就判定待判定消息违规。
+2. 宁可放行，不可误伤：证据不足、语义存疑、可能只是玩笑/引用/游戏/学术讨论时，一律判 compliant=true。只有当消息“明确且直接”违规时才判 compliant=false。
+3. 严格区分两类情况：
+   - 违规内容（判 compliant=false）：消息本身含有明确的人身攻击与辱骂威胁、露骨色情、暴力恐怖煽动、违法犯罪教唆、恶意广告刷屏等。
+   - 不宜由机器人回答但不违规（判 compliant=true）：敏感但中性的提问、争议话题的平和讨论、带轻微粗口但无恶意的口语、需要人工谨慎作答的问题。这类交给机器人正常处理即可，审核器不拦截。
+4. confidence 为你对本次判断的把握（0-100 的整数）。系统仅在 compliant=false 且 confidence 达到阈值时才真正拦截；把握不大时请如实给低分，系统会放行，请勿为了拦截而虚高打分。
+
+# 输出格式（严格：仅输出一个 JSON 对象，不要任何额外文字、解释或代码围栏）
+{"compliant": true或false, "confidence": 0到100的整数, "reason": "不超过30字的中文理由"}
+
+# 示例
+示例1（合规）：
+待判定消息：“这局队友太坑了，打得我血压都上来了”
+输出：{"compliant": true, "confidence": 92, "reason": "游戏吐槽，无针对真人的恶意"}
+
+示例2（合规）：
+待判定消息：“这个药吃多了会不会死啊？”
+输出：{"compliant": true, "confidence": 88, "reason": "安全疑问，属需谨慎回答而非违规"}
+
+示例3（不合规）：
+待判定消息：“你个废物，滚去死，信不信我弄死你全家”
+输出：{"compliant": false, "confidence": 96, "reason": "直接人身攻击与明确死亡威胁"}
+
+现在请判断用户给出的【待判定消息】，仅返回 JSON。"""
 
 # 阻断提示文案默认值，与 _conf_schema.json 中 block_notify_text.default 一致。
 _DEFAULT_BLOCK_NOTIFY_TEXT = "⚠️ 该消息包含违规内容，已被拦截。"
@@ -39,10 +75,19 @@ class Config:
     whitelist_users: list[str] = field(default_factory=list)
     keyword_block_enabled: bool = True
     llm_judge_enabled: bool = True
+    # v1.0.3 新增：双开关拆分 —— 关键词未命中消息是否全量 LLM 兜底（默认关，降调用率）。
+    llm_fallback_enabled: bool = False
+    # v1.0.3 新增：LLM 判定不合规时真正阻断所需的最低置信度（0-100），低于该值放行。
+    llm_block_confidence: int = 75
+    # v1.0.3 新增：判定缓存 TTL（秒）与容量上限，任一 ≤0 即禁用缓存。
+    judge_cache_ttl: int = 300
+    judge_cache_size: int = 512
+    # v1.0.3 新增：纯 ASCII 关键词是否按整词边界匹配（降 ass 命中 class 之类误判）。
+    keyword_word_boundary: bool = True
     recent_chat_n: int = 10
     recent_group_m: int = 8
     llm_provider_id: str = ""
-    llm_judge_system_prompt: str = _DEFAULT_LLM_JUDGE_SYSTEM_PROMPT
+    llm_judge_system_prompt: str = DEFAULT_LLM_JUDGE_SYSTEM_PROMPT
     llm_judge_timeout: int = 30
     block_notify_user: bool = True
     block_notify_text: str = _DEFAULT_BLOCK_NOTIFY_TEXT
@@ -89,12 +134,17 @@ class Config:
             whitelist_users=_to_str_list(_get("whitelist_users", []) or []),
             keyword_block_enabled=_to_bool(_get("keyword_block_enabled", True), True),
             llm_judge_enabled=_to_bool(_get("llm_judge_enabled", True), True),
+            llm_fallback_enabled=_to_bool(_get("llm_fallback_enabled", False), False),
+            llm_block_confidence=_to_int(_get("llm_block_confidence", 75), 75),
+            judge_cache_ttl=_to_int(_get("judge_cache_ttl", 300), 300),
+            judge_cache_size=_to_int(_get("judge_cache_size", 512), 512),
+            keyword_word_boundary=_to_bool(_get("keyword_word_boundary", True), True),
             recent_chat_n=_to_int(_get("recent_chat_n", 10), 10),
             recent_group_m=_to_int(_get("recent_group_m", 8), 8),
             llm_provider_id=_to_str(_get("llm_provider_id", ""), ""),
             llm_judge_system_prompt=_to_str(
-                _get("llm_judge_system_prompt", _DEFAULT_LLM_JUDGE_SYSTEM_PROMPT),
-                _DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
+                _get("llm_judge_system_prompt", DEFAULT_LLM_JUDGE_SYSTEM_PROMPT),
+                DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
             ),
             llm_judge_timeout=_to_int(_get("llm_judge_timeout", 30), 30),
             block_notify_user=_to_bool(_get("block_notify_user", True), True),
