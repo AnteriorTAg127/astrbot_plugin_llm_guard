@@ -32,7 +32,7 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.api.util import get_astrbot_plugin_data_path
 
 from .llm_guard.auditor import audit
 from .llm_guard.config import (
@@ -54,7 +54,7 @@ class LLMGuardPlugin(Star):
     业务逻辑（配置/存储/匹配/审查/上下文缓冲）由各依赖模块承担。
 
     Attributes:
-        context: AstrBot 上下文，用于调用 llm_generate、conversation_manager 等。
+        context: AstrBot 上下文，用于调用 llm_generate、conversations 等。
         config: AstrBotConfig（dict 子类），含 _conf_schema.json 全部 key；
             通过 ``Config.from_config(self.config)`` 转为类型安全的运行时视图。
         storage: SQLite 持久化封装，在 ``initialize`` 中创建。
@@ -84,9 +84,7 @@ class LLMGuardPlugin(Star):
         任何单步异常都仅记日志并尽量继续，避免阻塞插件加载。
         """
         # 1. 解析并确保数据目录存在。
-        data_dir = (
-            Path(get_astrbot_data_path()) / "plugin_data" / "astrbot_plugin_llm_guard"
-        )
+        data_dir = Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_llm_guard"
         data_dir.mkdir(parents=True, exist_ok=True)
         # Create wordlist import directory (idempotent)
         (data_dir / "wordlists").mkdir(parents=True, exist_ok=True)

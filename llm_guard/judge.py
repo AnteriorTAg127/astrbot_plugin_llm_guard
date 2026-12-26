@@ -122,7 +122,7 @@ async def judge(
 
     Args:
         event: AstrBot 消息事件对象（``on_llm_request`` 钩子传入）。
-        context: 插件运行上下文（提供 ``conversation_manager`` / ``llm_generate``
+        context: 插件运行上下文（提供 ``conversations`` / ``llm_generate``
             / ``get_current_chat_provider_id``）。
         config: 插件配置（提供判定相关的 provider/超时/条数/prompt/阈值/缓存等字段）。
         group_buffer: 群聊原始消息内存缓冲。
@@ -374,7 +374,7 @@ async def _collect_chat_history(
 ) -> list[str]:
     """收集当前会话最近 ``n`` 条 LLM 历史，格式化成可读文本行。
 
-    通过 ``conversation_manager`` 取当前会话的 ``Conversation.history``。
+    通过 ``conversations`` 取当前会话的 ``Conversation.history``。
     注意 ``history`` 实际是 ``json.dumps`` 得到的 **JSON 字符串**（见
     ``astrbot/core/conversation_mgr.py`` 中 ``_convert_conv_from_v2_to_v1``），
     本函数对此做容错：str 则尝试 ``json.loads``，已是 list 则直接用，解析
@@ -385,7 +385,7 @@ async def _collect_chat_history(
     取其中 dict 的 ``text`` 字段拼接；其它类型 ``str()`` 兜底。
 
     Args:
-        context: 提供 ``conversation_manager`` 的运行上下文。
+        context: 提供 ``conversations`` 的运行上下文。
         umo: 会话来源标识。
         n: 取末尾 n 条；``n <= 0`` 返回 ``[]``。
 
@@ -395,7 +395,7 @@ async def _collect_chat_history(
     if n <= 0:
         return []
 
-    conv_mgr = getattr(context, "conversation_manager", None)
+    conv_mgr = getattr(context, "conversations", None)
     if conv_mgr is None:
         return []
 

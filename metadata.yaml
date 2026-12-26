@@ -10,3 +10,8 @@ help: |
   群聊内容审查插件。命中违规关键词或经 LLM 判定不合规的消息会被自动阻断并记录到 Web 面板。
   管理员指令：/llm_guard status|on|off|judge on/off|kw list|kw add <word>|kw del <word>|reload
   Web 面板提供违规记录查询（可按群筛选）、关键词管理与配置修改。
+views:
+  - name: llm_guard
+    target: plugin_page
+    title: LLM Guard
+    description: 违规记录查询、关键词管理与配置修改。
