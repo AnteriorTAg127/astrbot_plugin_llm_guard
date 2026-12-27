@@ -148,6 +148,8 @@ async def judge(
     if matched_keyword:
         logger.debug(f"llm_guard 复核触发(盲审): keyword={matched_keyword!r}")
 
+    # Runtime guard: a zero/negative timeout makes wait_for always fail-open.
+    # Clamp to at least 1s so persisted legacy config cannot disable judging.
     # 顶层兜底：任何未预期异常都放行，绝不让判定逻辑拖垮原 LLM 流程。
     try:
         umo = event.unified_msg_origin
@@ -210,9 +212,9 @@ async def judge(
                     prompt=user_prompt,
                     system_prompt=system_prompt,
                 ),
-                timeout=config.llm_judge_timeout,
+                timeout=max(1, min(300, config.llm_judge_timeout)),
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("LLM 判定超时，放行")
             metrics.incr("timeout")
             return (True, "", _JudgeOutcome.TIMEOUT)

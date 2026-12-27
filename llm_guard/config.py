@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .schema_bounds import INT_BOUNDS
+
 __all__ = [
     "Config",
     "DEFAULT_LLM_JUDGE_SYSTEM_PROMPT",
@@ -101,7 +103,7 @@ class Config:
         对每一项做宽容转换：
         - bool：接受真正的 bool，否则按"是否为真值字符串/数字"判断；非预期类型回退默认。
         - int：接受 int（bool 排除，因 bool 是 int 子类）；能转 int 的字符串也接受；
-          越界或无法转换时回退默认。
+          越界（按 ``_conf_schema.json`` 的 minimum/maximum）或无法转换时回退默认。
         - str：接受任意可 str() 的值；None 视为缺省回退默认。
         - list：仅接受 list/tuple，逐项转 str；None 或其它类型回退空列表。
 
@@ -135,25 +137,37 @@ class Config:
             keyword_block_enabled=_to_bool(_get("keyword_block_enabled", True), True),
             llm_judge_enabled=_to_bool(_get("llm_judge_enabled", True), True),
             llm_fallback_enabled=_to_bool(_get("llm_fallback_enabled", False), False),
-            llm_block_confidence=_to_int(_get("llm_block_confidence", 75), 75),
-            judge_cache_ttl=_to_int(_get("judge_cache_ttl", 300), 300),
-            judge_cache_size=_to_int(_get("judge_cache_size", 512), 512),
+            llm_block_confidence=_to_int(
+                _get("llm_block_confidence", 75), 75, "llm_block_confidence"
+            ),
+            judge_cache_ttl=_to_int(
+                _get("judge_cache_ttl", 300), 300, "judge_cache_ttl"
+            ),
+            judge_cache_size=_to_int(
+                _get("judge_cache_size", 512), 512, "judge_cache_size"
+            ),
             keyword_word_boundary=_to_bool(_get("keyword_word_boundary", True), True),
-            recent_chat_n=_to_int(_get("recent_chat_n", 10), 10),
-            recent_group_m=_to_int(_get("recent_group_m", 8), 8),
+            recent_chat_n=_to_int(_get("recent_chat_n", 10), 10, "recent_chat_n"),
+            recent_group_m=_to_int(_get("recent_group_m", 8), 8, "recent_group_m"),
             llm_provider_id=_to_str(_get("llm_provider_id", ""), ""),
             llm_judge_system_prompt=_to_str(
                 _get("llm_judge_system_prompt", DEFAULT_LLM_JUDGE_SYSTEM_PROMPT),
                 DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
             ),
-            llm_judge_timeout=_to_int(_get("llm_judge_timeout", 30), 30),
+            llm_judge_timeout=_to_int(
+                _get("llm_judge_timeout", 30), 30, "llm_judge_timeout"
+            ),
             block_notify_user=_to_bool(_get("block_notify_user", True), True),
             block_notify_text=_to_str(
                 _get("block_notify_text", _DEFAULT_BLOCK_NOTIFY_TEXT),
                 _DEFAULT_BLOCK_NOTIFY_TEXT,
             ),
-            group_buffer_capacity=_to_int(_get("group_buffer_capacity", 50), 50),
-            record_retention_days=_to_int(_get("record_retention_days", 90), 90),
+            group_buffer_capacity=_to_int(
+                _get("group_buffer_capacity", 50), 50, "group_buffer_capacity"
+            ),
+            record_retention_days=_to_int(
+                _get("record_retention_days", 90), 90, "record_retention_days"
+            ),
         )
 
 
@@ -175,25 +189,40 @@ def _to_bool(value: Any, default: bool) -> bool:
     return default
 
 
-def _to_int(value: Any, default: int) -> int:
-    """把任意值宽容转为 int；无法转换或越界时回退默认。
+def _to_int(value: Any, default: int, key: str | None = None) -> int:
+    """把任意值宽容转为 int；无法转换或超出 schema 边界时回退默认。
 
     注意 bool 是 int 子类，这里显式排除（True/False 不当作 1/0 配置值）。
+
+    Args:
+        value: 原始配置值。
+        default: 转换失败或越界时使用的默认值。
+        key: 对应的 schema 配置键；为 ``None`` 或 schema 无界时不做范围检查。
+
+    Returns:
+        合法的整数值，保证落在 schema 的 ``[minimum, maximum]`` 内。
     """
+    bounds = INT_BOUNDS.get(key) if key is not None else None
+
+    def _finish(result: int) -> int:
+        if bounds is not None and not (bounds[0] <= result <= bounds[1]):
+            return default
+        return result
+
     if isinstance(value, bool):
         return default
     if isinstance(value, int):
-        return value
+        return _finish(value)
     if isinstance(value, float):
         if value.is_integer():
-            return int(value)
+            return _finish(int(value))
         return default
     if isinstance(value, str):
         s = value.strip()
         if not s:
             return default
         try:
-            return int(s)
+            return _finish(int(s))
         except ValueError:
             return default
     return default

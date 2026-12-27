@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +30,17 @@ from astrbot.api.web import json_response, request
 
 from .config import Config
 from .metrics import metrics
+from .schema_bounds import INT_BOUNDS
 from .utils import parse_keyword_input
 
 __all__ = ["register_routes", "ALLOWED_CONFIG_KEYS"]
+
+# Wordlist import is restricted to plain .txt basenames directly inside wordlists/.
+_WORDLIST_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALLOWED_WORDLIST_SUFFIXES: frozenset[str] = frozenset({".txt"})
+_INVALID_WORDLIST_MSG = (
+    "Invalid wordlist filename (only plain .txt files inside wordlists/ are allowed)"
+)
 
 
 # 允许通过 POST /config 修改的配置 key 集合，与 _conf_schema.json 的 20 项一一对应。
@@ -84,12 +93,56 @@ _CONFIG_KEY_TYPES: dict[str, type] = {
     "record_retention_days": int,
 }
 
+# Inclusive integer bounds loaded from _conf_schema.json, shared with Config.
+_CONFIG_INT_BOUNDS: dict[str, tuple[int, int]] = INT_BOUNDS
+
+
+def _wordlists_dir() -> Path:
+    """Return the resolved base directory for wordlist .txt files."""
+    return (
+        Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_llm_guard" / "wordlists"
+    ).resolve()
+
+
+def _resolve_wordlist_file(fname: Any) -> Path:
+    """Validate a wordlist filename and resolve it strictly inside wordlists_dir.
+
+    Rejects path separators, ``..`` segments, non-whitelisted suffixes, symlink
+    escapes, and anything that is not a regular file. The returned path is safe
+    to open for reading.
+
+    Args:
+        fname: User-supplied wordlist filename.
+
+    Returns:
+        Resolved path of an existing regular .txt file inside wordlists_dir.
+
+    Raises:
+        ValueError: Filename is invalid or points outside wordlists_dir.
+    """
+    if not isinstance(fname, str) or not fname:
+        raise ValueError(_INVALID_WORDLIST_MSG)
+    if "/" in fname or "\\" in fname or "\x00" in fname or fname in (".", ".."):
+        raise ValueError(_INVALID_WORDLIST_MSG)
+    if not _WORDLIST_NAME_RE.fullmatch(fname):
+        raise ValueError(_INVALID_WORDLIST_MSG)
+    if Path(fname).suffix.lower() not in _ALLOWED_WORDLIST_SUFFIXES:
+        raise ValueError(_INVALID_WORDLIST_MSG)
+    base = _wordlists_dir()
+    fp = (base / fname).resolve()
+    if not fp.is_relative_to(base) or fp.parent != base:
+        raise ValueError(_INVALID_WORDLIST_MSG)
+    if fp.is_symlink() or not fp.is_file():
+        raise ValueError(_INVALID_WORDLIST_MSG)
+    return fp
+
 
 def _coerce_config_value(key: str, value: Any) -> Any:
     """对 POST /config 入参做宽容类型转换。
 
-    按各 key 的期望类型归一：bool / int / list / str。
-    无法合理转换时抛出 ``ValueError``，由调用方返回 code=1。
+    按各 key 的期望类型归一：bool / int / list / str；整数还须落在
+    ``_conf_schema.json`` 声明的 ``[minimum, maximum]`` 内。
+    无法合理转换或越界时抛出 ``ValueError``，由调用方返回 code=1。
 
     Args:
         key: 配置 key，调用方已确保在白名单内。
@@ -99,7 +152,7 @@ def _coerce_config_value(key: str, value: Any) -> Any:
         归一后的值（bool / int / list[str] / str）。
 
     Raises:
-        ValueError: 值无法转换为期望类型。
+        ValueError: 值无法转换为期望类型或超出允许范围。
     """
     expected = _CONFIG_KEY_TYPES[key]
 
@@ -121,19 +174,25 @@ def _coerce_config_value(key: str, value: Any) -> Any:
         # 显式排除 bool（bool 是 int 子类），避免 True 被当作 1。
         if isinstance(value, bool):
             raise ValueError(f"{key} 期望整数，不应为布尔值")
+        result: int
         if isinstance(value, int):
-            return value
-        if isinstance(value, float) and value.is_integer():
-            return int(value)
-        if isinstance(value, str):
+            result = value
+        elif isinstance(value, float) and value.is_integer():
+            result = int(value)
+        elif isinstance(value, str):
             s = value.strip()
             if not s:
                 raise ValueError(f"{key} 期望整数，得到空字符串")
             try:
-                return int(s)
+                result = int(s)
             except ValueError as exc:
                 raise ValueError(f"{key} 期望整数，无法解析: {value!r}") from exc
-        raise ValueError(f"{key} 期望整数，得到 {type(value).__name__}")
+        else:
+            raise ValueError(f"{key} 期望整数，得到 {type(value).__name__}")
+        bounds = _CONFIG_INT_BOUNDS.get(key)
+        if bounds is not None and not (bounds[0] <= result <= bounds[1]):
+            raise ValueError(f"{key} 超出允许范围 [{bounds[0]}, {bounds[1]}]: {result}")
+        return result
 
     if expected is list:
         if isinstance(value, list):
@@ -407,26 +466,22 @@ def register_routes(context: Any, plugin: Any) -> None:
     async def _wordlists_files() -> Any:
         """GET wordlists/files — 列出 wordlists 目录下 .txt 文件及行数统计。"""
         try:
-            wordlists_dir = (
-                Path(get_astrbot_plugin_data_path())
-                / "astrbot_plugin_llm_guard"
-                / "wordlists"
-            )
+            wordlists_dir = _wordlists_dir()
             if not wordlists_dir.is_dir():
                 return json_response({"code": 0, "data": {"files": []}, "msg": "ok"})
             files: list[dict[str, Any]] = []
             for entry in sorted(wordlists_dir.iterdir(), key=lambda e: e.name.lower()):
-                if not entry.is_file():
-                    continue
-                if entry.suffix.lower() != ".txt":
-                    continue
                 name = entry.name
                 try:
-                    size = entry.stat().st_size
+                    fp = _resolve_wordlist_file(name)
+                except ValueError:
+                    continue
+                try:
+                    size = fp.stat().st_size
                 except OSError:
                     size = 0
                 try:
-                    with open(entry, encoding="utf-8") as fh:
+                    with open(fp, encoding="utf-8") as fh:
                         lines = fh.readlines()
                     effective = [
                         ln
@@ -459,15 +514,14 @@ def register_routes(context: Any, plugin: Any) -> None:
                 return json_response(
                     {"code": 1, "msg": "缺少或非法参数 files（应为非空数组）"}
                 )
-            wordlists_dir = (
-                Path(get_astrbot_plugin_data_path())
-                / "astrbot_plugin_llm_guard"
-                / "wordlists"
-            )
             # 第一遍扫描：收集所有词及其来源文件（按指定文件名列表）。
             word_sources: dict[str, str] = {}
             for fname in file_names:
-                fp = wordlists_dir / fname
+                try:
+                    fp = _resolve_wordlist_file(fname)
+                except ValueError as exc:
+                    logger.warning("llm_guard 词库预览: 拒绝非法文件名")
+                    return json_response({"code": 1, "msg": str(exc)})
                 try:
                     with open(fp, encoding="utf-8") as fh:
                         for raw in fh:
@@ -477,7 +531,7 @@ def register_routes(context: Any, plugin: Any) -> None:
                             if word not in word_sources:
                                 word_sources[word] = fname
                 except (OSError, UnicodeDecodeError) as e:
-                    logger.warning(f"llm_guard 词库预览: 跳过文件 {fname}: {e}")
+                    logger.warning(f"llm_guard 词库预览: 读取词库文件失败: {e}")
             # 查库中的现有关键词。
             existing_rows = await plugin.storage.list_keywords()
             # {(keyword, is_regex), ...}
@@ -529,15 +583,31 @@ def register_routes(context: Any, plugin: Any) -> None:
             overwritten = 0
             errors = 0
             error_details: list[dict[str, str]] = []
+            mutated = False
             for item in actions:
+                if not isinstance(item, dict):
+                    errors += 1
+                    error_details.append(
+                        {"word": "", "action": "", "reason": "无效的 action 元素"}
+                    )
+                    continue
                 word = item.get("word")
                 action = item.get("action")
-                if not word or action not in ("skip", "add", "overwrite"):
+                if (
+                    not isinstance(word, str)
+                    or not word.strip()
+                    or action
+                    not in (
+                        "skip",
+                        "add",
+                        "overwrite",
+                    )
+                ):
                     errors += 1
                     error_details.append(
                         {
-                            "word": word or "",
-                            "action": action or "",
+                            "word": word if isinstance(word, str) else "",
+                            "action": action if isinstance(action, str) else "",
                             "reason": "无效的 word 或 action",
                         }
                     )
@@ -548,17 +618,19 @@ def register_routes(context: Any, plugin: Any) -> None:
                     elif action == "add":
                         await plugin.storage.add_keyword(word, False)
                         added += 1
+                        mutated = True
                     elif action == "overwrite":
                         await plugin.storage.remove_keyword(word)
                         await plugin.storage.add_keyword(word, False)
                         overwritten += 1
+                        mutated = True
                 except Exception as e:  # noqa: BLE001
                     errors += 1
                     error_details.append(
                         {"word": word, "action": action, "reason": str(e)}
                     )
             # 导入完成后热重载匹配器。
-            if added > 0 or overwritten > 0:
+            if mutated:
                 await _reload_matcher(plugin)
             result: dict[str, Any] = {
                 "code": 0,
