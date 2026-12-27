@@ -331,7 +331,8 @@ def test_error_responses_include_status_error_and_keep_code_contract(
     result = _call(context.routes[(route, method)], body=body)
     assert result["code"] == 1
     assert result["status"] == "error"
-    assert isinstance(result.get("msg"), str) and result["msg"]
+    assert isinstance(result.get("message"), str) and result["message"]
+    assert result["msg"] == result["message"]
 
 
 def test_success_response_keeps_code_zero_without_error_status(plugin_env) -> None:
@@ -340,3 +341,24 @@ def test_success_response_keeps_code_zero_without_error_status(plugin_env) -> No
     assert result["code"] == 0
     assert result["msg"] == "ok"
     assert "status" not in result
+
+
+@pytest.mark.parametrize(
+    ("route", "method", "body"),
+    [
+        ("/llm_guard/keyword_del", "POST", {}),
+        ("/llm_guard/config", "POST", {"llm_judge_timeout": "not-an-int"}),
+        ("/llm_guard/wordlists/preview", "POST", {"files": []}),
+        ("/llm_guard/wordlists/import", "POST", {}),
+    ],
+)
+def test_all_error_routes_expose_bridge_message(
+    plugin_env, route: str, method: str, body: Any
+) -> None:
+    """Bridge reads `status == "error"` plus `message`, not `msg`."""
+    context, _, _, _ = plugin_env
+    result = _call(context.routes[(route, method)], body=body)
+    assert result["code"] == 1
+    assert result["status"] == "error"
+    assert isinstance(result.get("message"), str) and result["message"]
+    assert result["msg"] == result["message"]

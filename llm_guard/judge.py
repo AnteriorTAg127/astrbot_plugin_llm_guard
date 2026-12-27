@@ -18,8 +18,9 @@ v1.0.3 关键改进：
   低置信拒绝放行。旧自定义 prompt 不返回 confidence 时按 100 处理（向后兼容，
   行为同 v1.0.2）。
 - **判定缓存**：内存 LRU+TTL，命中直接复用历史结论，不重复调 LLM；策略哈希
-   （system_prompt + 阈值）、Provider/模型指纹与完整判定 prompt 哈希共同构成
-   缓存键，任一变更自动使旧缓存失效。
+   （system_prompt + 阈值）与 Provider/模型指纹共同构成缓存键，文本以归一化
+   sha256 作为主键，会话/群聊历史不参与缓存键，使同一文本在不同历史下也能
+   命中缓存；策略或判定模型变更自动使旧缓存失效。
 - **metrics**：对各路径计数，支撑 LLM 调用率/缓存命中率可观测性。
 
 设计原则（见 PRD §6 边界 / §7 非功能）：
@@ -112,8 +113,9 @@ async def judge(
 
     **缓存语义**：先解析判定 Provider/模型与完整判定 prompt（含会话历史、
     群聊上下文），再查判定缓存（键含 group_key/sender_id/policy_hash/
-    Provider 指纹/prompt 哈希/归一化文本 sha256）；命中则直接复用历史结论
-    并计 ``cache_hits``，不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）
+    Provider 指纹/归一化文本 sha256）；历史只影响新鲜调用的 prompt，不参与
+    缓存键，避免历史微变令缓存永不命中。命中则直接复用历史结论并计
+    ``cache_hits``，不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）
     写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。缓存读写异常一律
     就地兜底，不影响判定主流程。
 
@@ -185,11 +187,6 @@ async def judge(
         group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
         system_prompt = config.llm_judge_system_prompt
         user_prompt = _build_user_prompt(event, chat_lines, group_lines)
-        prompt_hash = hashlib.sha256(
-            json.dumps(
-                [system_prompt, user_prompt], ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
-        ).hexdigest()
 
         cache = _get_cache(config)
         cache_key = ""
@@ -200,7 +197,6 @@ async def judge(
                 raw_text,
                 policy_hash,
                 provider_fingerprint,
-                prompt_hash,
             )
             try:
                 cached = cache.get(cache_key)

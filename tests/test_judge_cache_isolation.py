@@ -102,11 +102,12 @@ class _ConversationManager:
 
 @pytest.fixture
 def cache_setup(monkeypatch):
-    """Use an isolated cache instance with real _get_cache disabled."""
+    """Use an isolated cache instance plus controllable group-history buffer."""
     cache = JudgeCache(max_size=16, ttl_seconds=300)
+    group_recent: list[str] = []
     monkeypatch.setattr(judge, "_get_cache", lambda config: cache)
-    monkeypatch.setattr(judge, "_collect_group_recent", lambda *a: [])
-    return cache
+    monkeypatch.setattr(judge, "_collect_group_recent", lambda *a: list(group_recent))
+    return SimpleNamespace(cache=cache, group_recent=group_recent)
 
 
 @pytest.mark.asyncio
@@ -119,7 +120,7 @@ async def test_cache_hits_for_identical_provider_and_context(cache_setup) -> Non
 
     assert first == second
     assert len(context.calls) == 1
-    assert len(cache_setup) == 1
+    assert len(cache_setup.cache) == 1
 
 
 @pytest.mark.asyncio
@@ -136,18 +137,19 @@ async def test_cache_isolated_by_provider_id_and_model(cache_setup) -> None:
     await judge.judge(_Event(), context_b, cfg, None)
     assert len(context_a.calls) == 1
     assert len(context_b.calls) == 1
-    assert len(cache_setup) == 2
+    assert len(cache_setup.cache) == 2
 
     # Same provider ID but the underlying model changed -> no stale hit.
     providers["provider-a"] = _Provider("model-y")
     context_a2 = _Context("provider-a", providers)
     await judge.judge(_Event(), context_a2, cfg, None)
     assert len(context_a2.calls) == 1
-    assert len(cache_setup) == 3
+    assert len(cache_setup.cache) == 3
 
 
 @pytest.mark.asyncio
-async def test_cache_isolated_by_chat_history_context(cache_setup) -> None:
+async def test_cache_hits_across_different_chat_history_context(cache_setup) -> None:
+    """Same normalized text must hit cache even when chat history changes."""
     cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
     context_a = _Context(chat_lines=["用户: previous A"])
     context_b = _Context(chat_lines=["用户: previous B"])
@@ -156,9 +158,55 @@ async def test_cache_isolated_by_chat_history_context(cache_setup) -> None:
     await judge.judge(_Event(), context_b, cfg, None)
 
     assert len(context_a.calls) == 1
-    assert len(context_b.calls) == 1
-    assert len(cache_setup) == 2
-    assert context_a.calls[0]["prompt"] != context_b.calls[0]["prompt"]
+    assert len(context_b.calls) == 0
+    assert len(cache_setup.cache) == 1
+
+
+@pytest.mark.asyncio
+async def test_cache_hits_across_different_group_history(cache_setup) -> None:
+    """Same normalized text must hit cache even when group buffer changes."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    context_a = _Context()
+    context_b = _Context()
+
+    await judge.judge(_Event(), context_a, cfg, None)
+    cache_setup.group_recent.append("其他用户: unrelated group message")
+    await judge.judge(_Event(), context_b, cfg, None)
+
+    assert len(context_a.calls) == 1
+    assert len(context_b.calls) == 0
+    assert len(cache_setup.cache) == 1
+
+
+@pytest.mark.asyncio
+async def test_cache_isolated_by_policy_and_normalizes_text(cache_setup) -> None:
+    """Policy/threshold changes invalidate cache; case/whitespace variants share it."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    context_a = _Context()
+    context_b = _Context()
+
+    first = await judge.judge(_Event(), context_a, cfg, None)
+    assert len(context_a.calls) == 1
+
+    # Case and whitespace normalization still hit the same key.
+    class _VariantEvent(_Event):
+        @property
+        def message_str(self) -> str:
+            return "  HELLO   WORLD  "
+
+    second = await judge.judge(_VariantEvent(), context_b, cfg, None)
+    assert second == first
+    assert len(context_b.calls) == 0
+    assert len(cache_setup.cache) == 1
+
+    # Policy threshold change invalidates the old verdict.
+    cfg_strict = Config.from_config(
+        {"judge_cache_ttl": 300, "judge_cache_size": 16, "llm_block_confidence": 80}
+    )
+    context_c = _Context()
+    await judge.judge(_Event(), context_c, cfg_strict, None)
+    assert len(context_c.calls) == 1
+    assert len(cache_setup.cache) == 2
 
 
 @pytest.mark.asyncio
