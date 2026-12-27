@@ -9,7 +9,8 @@
 
 约定：
 - 所有端点统一返回 ``{"code": 0, "data": ..., "msg": "ok"}``；
-  异常时返回 ``{"code": 1, "msg": "<错误信息>"}``。
+  异常时返回 ``{"code": 1, "status": "error", "msg": "<错误信息>"}``，
+  兼容 AstrBot 前端 bridge 仅识别 ``status: "error"`` 的约定。
 - 路由前缀为 ``/llm_guard``，前端 ``bridge.apiGet("records")``
   会被 AstrBot 转发到 ``/api/v1/plugins/extensions/llm_guard/records``。
 - 为规避 AstrBot 路由对 path 参数的兼容差异，id 统一走 query / POST body 传递，
@@ -259,7 +260,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /records 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _records_stats() -> Any:
         """GET records/stats — 各群违规计数 + 近 24h 违规总数。"""
@@ -275,22 +276,26 @@ def register_routes(context: Any, plugin: Any) -> None:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /records/stats 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _record_detail() -> Any:
         """GET record — 单条违规记录详情。query: rid。"""
         try:
             rid_raw = request.query.get("rid")
             if not rid_raw:
-                return json_response({"code": 1, "msg": "缺少参数 rid"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "缺少参数 rid"}
+                )
             rid = int(rid_raw)
             row = await plugin.storage.get_violation(rid)
             if row is None:
-                return json_response({"code": 1, "msg": f"记录不存在: rid={rid}"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": f"记录不存在: rid={rid}"}
+                )
             return json_response({"code": 0, "data": row, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /record 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _record_status() -> Any:
         """POST record_status — 更新违规记录状态。body: {rid, status, note?}。"""
@@ -300,7 +305,9 @@ def register_routes(context: Any, plugin: Any) -> None:
             status = data.get("status")
             note = data.get("note")
             if rid_raw is None or status is None:
-                return json_response({"code": 1, "msg": "缺少参数 rid 或 status"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "缺少参数 rid 或 status"}
+                )
             rid = int(rid_raw)
             await plugin.storage.update_violation_status(rid, status, note)
             return json_response(
@@ -308,7 +315,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /record_status 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _record_delete() -> Any:
         """POST record_delete — 删除违规记录。body: {rid}。"""
@@ -316,13 +323,15 @@ def register_routes(context: Any, plugin: Any) -> None:
             data = await request.json(default={})
             rid_raw = data.get("rid")
             if rid_raw is None:
-                return json_response({"code": 1, "msg": "缺少参数 rid"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "缺少参数 rid"}
+                )
             rid = int(rid_raw)
             await plugin.storage.delete_violation(rid)
             return json_response({"code": 0, "data": {"rid": rid}, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /record_delete 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _keywords() -> Any:
         """GET keywords — 关键词列表。返回 [{id, keyword, is_regex}, ...]。"""
@@ -335,7 +344,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return json_response({"code": 0, "data": {"rows": rows}, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /keywords 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _keyword_add() -> Any:
         """POST keyword_add — 新增关键词并热重载匹配器。body: {raw}。
@@ -347,10 +356,14 @@ def register_routes(context: Any, plugin: Any) -> None:
             data = await request.json(default={})
             raw = data.get("raw")
             if not raw or not isinstance(raw, str):
-                return json_response({"code": 1, "msg": "缺少或非法参数 raw"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "缺少或非法参数 raw"}
+                )
             word, is_regex = parse_keyword_input(raw)
             if not word:
-                return json_response({"code": 1, "msg": "解析后的关键词为空"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "解析后的关键词为空"}
+                )
             added = await plugin.storage.add_keyword(word, is_regex)
             # 无论是否新增，都重载一次匹配器，保证内存与库一致。
             await _reload_matcher(plugin)
@@ -363,7 +376,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /keyword_add 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _keyword_del() -> Any:
         """POST keyword_del — 删除关键词并热重载匹配器。body: {raw}（与 add 对称）。
@@ -380,17 +393,23 @@ def register_routes(context: Any, plugin: Any) -> None:
                 raw = data.get("keyword")
             if not raw or not isinstance(raw, str):
                 return json_response(
-                    {"code": 1, "msg": "缺少或非法参数 raw（或 keyword）"}
+                    {
+                        "code": 1,
+                        "status": "error",
+                        "msg": "缺少或非法参数 raw（或 keyword）",
+                    }
                 )
             keyword, _is_regex = parse_keyword_input(raw)
             if not keyword:
-                return json_response({"code": 1, "msg": "解析后的关键词为空"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "解析后的关键词为空"}
+                )
             removed = await plugin.storage.remove_keyword(keyword)
             await _reload_matcher(plugin)
             return json_response({"code": 0, "data": {"removed": removed}, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /keyword_del 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _config_get() -> Any:
         """GET config — 读取全部 20 项配置。"""
@@ -400,7 +419,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return json_response({"code": 0, "data": data, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /config GET 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _config_post() -> Any:
         """POST config — 部分更新配置。body: dict，仅白名单内 key 生效。
@@ -412,7 +431,9 @@ def register_routes(context: Any, plugin: Any) -> None:
         try:
             body = await request.json(default={})
             if not isinstance(body, dict):
-                return json_response({"code": 1, "msg": "请求体应为 JSON 对象"})
+                return json_response(
+                    {"code": 1, "status": "error", "msg": "请求体应为 JSON 对象"}
+                )
             unknown = [k for k in body if k not in ALLOWED_CONFIG_KEYS]
             known = {k: v for k, v in body.items() if k in ALLOWED_CONFIG_KEYS}
 
@@ -440,10 +461,10 @@ def register_routes(context: Any, plugin: Any) -> None:
             )
         except ValueError as e:  # 类型转换失败：返回明确提示，不落盘。
             logger.warning(f"llm_guard web /config POST 类型校验失败: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /config POST 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     # ------------------------------------------------------------------
     # 可观测性指标（v1.0.3）
@@ -458,7 +479,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return json_response({"code": 0, "data": metrics.snapshot(), "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /metrics 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     # ------------------------------------------------------------------
     # 词库文件批量导入（v1.0.2）
@@ -503,7 +524,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return json_response({"code": 0, "data": {"files": files}, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /wordlists/files 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _wordlists_preview() -> Any:
         """POST wordlists/preview — 预览导入结果，去重并标记 new/exists/conflict。"""
@@ -512,7 +533,11 @@ def register_routes(context: Any, plugin: Any) -> None:
             file_names = body.get("files", [])
             if not isinstance(file_names, list) or not file_names:
                 return json_response(
-                    {"code": 1, "msg": "缺少或非法参数 files（应为非空数组）"}
+                    {
+                        "code": 1,
+                        "status": "error",
+                        "msg": "缺少或非法参数 files（应为非空数组）",
+                    }
                 )
             # 第一遍扫描：收集所有词及其来源文件（按指定文件名列表）。
             word_sources: dict[str, str] = {}
@@ -521,7 +546,9 @@ def register_routes(context: Any, plugin: Any) -> None:
                     fp = _resolve_wordlist_file(fname)
                 except ValueError as exc:
                     logger.warning("llm_guard 词库预览: 拒绝非法文件名")
-                    return json_response({"code": 1, "msg": str(exc)})
+                    return json_response(
+                        {"code": 1, "status": "error", "msg": str(exc)}
+                    )
                 try:
                     with open(fp, encoding="utf-8") as fh:
                         for raw in fh:
@@ -567,7 +594,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return json_response({"code": 0, "data": {"entries": entries}, "msg": "ok"})
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /wordlists/preview 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     async def _wordlists_import() -> Any:
         """POST wordlists/import — 执行批量导入动作。body: {"actions": [...]}。"""
@@ -576,7 +603,11 @@ def register_routes(context: Any, plugin: Any) -> None:
             actions = body.get("actions", [])
             if not isinstance(actions, list) or not actions:
                 return json_response(
-                    {"code": 1, "msg": "缺少或非法参数 actions（应为非空数组）"}
+                    {
+                        "code": 1,
+                        "status": "error",
+                        "msg": "缺少或非法参数 actions（应为非空数组）",
+                    }
                 )
             added = 0
             skipped = 0
@@ -647,7 +678,7 @@ def register_routes(context: Any, plugin: Any) -> None:
             return json_response(result)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"llm_guard web /wordlists/import 异常: {e}")
-            return json_response({"code": 1, "msg": str(e)})
+            return json_response({"code": 1, "status": "error", "msg": str(e)})
 
     # 依次注册全部 14 个端点。
     context.register_web_api(f"{PREFIX}/records", _records, ["GET"], "违规记录分页列表")

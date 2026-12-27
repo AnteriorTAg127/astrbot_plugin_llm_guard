@@ -310,3 +310,33 @@ def test_wordlists_import_reloads_matcher_on_malformed_item(plugin_env) -> None:
     assert result["data"]["added"] == 1
     assert result["data"]["errors"] == 2
     assert plugin.matcher.reload_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("route", "method", "body"),
+    [
+        ("/llm_guard/config", "POST", {"llm_judge_timeout": 0}),
+        ("/llm_guard/wordlists/preview", "POST", {"files": ["../secret.txt"]}),
+        ("/llm_guard/wordlists/import", "POST", {"actions": "bad"}),
+        ("/llm_guard/keyword_add", "POST", {"raw": "   "}),
+        ("/llm_guard/record_delete", "POST", {}),
+        ("/llm_guard/records", "GET", None),
+        ("/llm_guard/record_status", "POST", {}),
+    ],
+)
+def test_error_responses_include_status_error_and_keep_code_contract(
+    plugin_env, route: str, method: str, body: Any
+) -> None:
+    context, _, _, _ = plugin_env
+    result = _call(context.routes[(route, method)], body=body)
+    assert result["code"] == 1
+    assert result["status"] == "error"
+    assert isinstance(result.get("msg"), str) and result["msg"]
+
+
+def test_success_response_keeps_code_zero_without_error_status(plugin_env) -> None:
+    context, _, _, _ = plugin_env
+    result = _call(context.routes[("/llm_guard/config", "GET")])
+    assert result["code"] == 0
+    assert result["msg"] == "ok"
+    assert "status" not in result
