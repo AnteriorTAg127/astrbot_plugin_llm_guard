@@ -770,6 +770,8 @@
         <span class="metric-item">新鲜调用<b id="m-llm-calls">—</b></span>
         <span class="metric-sep">·</span>
         <span class="metric-item">缓存命中<b id="m-cache-hits">—</b></span>
+        <span class="metric-sep">·</span>
+        <span class="metric-item">并发合并<b id="m-single-flight-hits">—</b></span>
       </div>
 
       <!-- 加载中 / 空状态 -->
@@ -1052,7 +1054,7 @@
               <label class="form-label" for="cfg-judge_cache_ttl"
                 >判定缓存有效期（秒）</label
               >
-              <div class="form-hint">相同消息复用上次判定，0=禁用</div>
+              <div class="form-hint">默认 60 秒；相同消息在有效期内复用上次判定，0=禁用</div>
               <input
                 id="cfg-judge_cache_ttl"
                 class="form-input"
@@ -1457,6 +1459,9 @@
           $("#m-cache-rate").textContent = pct(ratios.cache_hit_rate);
           $("#m-llm-calls").textContent = num(data ? data.llm_calls : undefined);
           $("#m-cache-hits").textContent = num(data ? data.cache_hits : undefined);
+          $("#m-single-flight-hits").textContent = num(
+            data ? data.single_flight_hits : undefined
+          );
           bar.style.display = "flex";
         } catch (_e) {
           bar.style.display = "none";

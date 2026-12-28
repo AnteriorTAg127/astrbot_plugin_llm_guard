@@ -18,7 +18,11 @@ v1.0.3 关键改进：
   低置信拒绝放行。旧自定义 prompt 不返回 confidence 时按 100 处理（向后兼容，
   行为同 v1.0.2）。
 - **判定缓存**：内存 LRU+TTL，命中直接复用历史结论，不重复调 LLM；策略哈希
-  （system_prompt + 阈值）变更自动使旧缓存失效。
+   （system_prompt + 阈值）与 Provider/模型指纹共同构成缓存键，文本以归一化
+   sha256 作为主键，会话/群聊历史不参与缓存键，使同一文本在不同历史下也能
+   命中缓存；策略或判定模型变更自动使旧缓存失效。同键并发判定通过 per-key
+   per-key single-flight 合并为一次 LLM 调用，避免突发消息放大成本与延迟；
+   single-flight 与 TTL 独立，``judge_cache_ttl=0`` 禁用缓存后仍合并并发判定。
 - **metrics**：对各路径计数，支撑 LLM 调用率/缓存命中率可观测性。
 
 设计原则（见 PRD §6 边界 / §7 非功能）：
@@ -38,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 
-from .judge_cache import JudgeCache, normalize_text
+from .judge_cache import JudgeCache, make_verdict_key, normalize_text
 from .metrics import metrics
 from .utils import extract_json
 
@@ -46,6 +50,17 @@ if TYPE_CHECKING:
     # 仅用于类型注解，运行期不强制 import（避免循环/初始化顺序问题）。
     from .config import Config
     from .group_buffer import GroupBuffer
+
+# Same-key in-flight verdicts, coalesced to a single LLM call.
+# Keyed by the full cache-key tuple; independent of TTL so that disabling the
+# cache (judge_cache_ttl=0) still coalesces concurrent bursts.
+_INFLIGHT: dict[str, asyncio.Future[tuple[bool, str, str]]] = {}
+
+
+def _consume_future_exception(future: asyncio.Future[Any]) -> None:
+    """Retrieve a leader exception so GC never logs "Future exception was never retrieved"."""
+    if not future.cancelled():
+        future.exception()
 
 
 class _JudgeOutcome:
@@ -109,11 +124,20 @@ async def judge(
     以消除「告知 LLM 命中了某关键词」带来的锚定偏误。这也保证同一文本在
     复核/兜底两条路径下 prompt 一致，从而共享判定缓存。
 
-    **缓存语义**：进入后先查判定缓存（键含 group_key/sender_id/policy_hash/
-    归一化文本 sha256）；命中则直接复用历史结论并计 ``cache_hits``，不重读
-    群缓冲、不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）写缓存，
-    TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。缓存读写异常一律就地兜底，
-    不影响判定主流程。
+    **缓存语义**：缓存键为 ``group_key|sender_id|policy_hash|
+    provider_fingerprint|sha256(归一化文本)``；``policy_hash`` 覆盖 system
+    prompt、阻断阈值及 ``recent_chat_n``/``recent_group_m``，但不包含会话或
+    群聊历史内容，避免历史微变令缓存永不命中。先解析判定 Provider/模型并
+    构造缓存键；命中则直接复用历史结论并计 ``cache_hits``，不读会话历史、
+    不构建 prompt、不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）
+    写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。sender 为空时
+    跳过缓存，避免同群不同用户共享结论。
+    同一缓存键的并发判定通过 per-key ``asyncio.Future`` 合并（single-flight），
+    独立于缓存 TTL（``judge_cache_ttl=0`` 仍合并并发）；跟随者复用首请求结论
+    并计 ``single_flight_hits``（不混入 ``cache_hits``），不重复调用 LLM；
+    首请求超时或异常时跟随者同样保守放行（fail-open），不写缓存；跟随者
+    自身被取消时抛出 ``CancelledError``，不额外计 error。
+    缓存读写异常一律就地兜底，不影响判定主流程。
 
     **置信度语义**：仅当 ``compliant=false`` 且 ``confidence >=
     config.llm_block_confidence`` 才阻断；低置信拒绝放行并计
@@ -122,7 +146,7 @@ async def judge(
 
     Args:
         event: AstrBot 消息事件对象（``on_llm_request`` 钩子传入）。
-        context: 插件运行上下文（提供 ``conversation_manager`` / ``llm_generate``
+        context: 插件运行上下文（提供 ``conversations`` / ``llm_generate``
             / ``get_current_chat_provider_id``）。
         config: 插件配置（提供判定相关的 provider/超时/条数/prompt/阈值/缓存等字段）。
         group_buffer: 群聊原始消息内存缓冲。
@@ -137,7 +161,8 @@ async def judge(
         - ``ok=False``：不合规，阻断；``outcome=_JudgeOutcome.LLM_REJECTED``。
         - 调用方应检查 ``outcome`` 来区分真实 LLM 批准与静默失败。
 
-    Metrics 计数：``cache_hits``（仅命中）、``llm_calls``（仅新鲜调用）、
+    Metrics 计数：``cache_hits``（仅缓存命中）、``single_flight_hits``
+    （仅同键并发跟随者）、``llm_calls``（仅新鲜调用）、
     ``approved`` / ``rejected`` / ``low_confidence_released`` / ``timeout`` /
     ``unparseable`` / ``error``。
 
@@ -148,15 +173,24 @@ async def judge(
     if matched_keyword:
         logger.debug(f"llm_guard 复核触发(盲审): keyword={matched_keyword!r}")
 
+    # Runtime guard: a zero/negative timeout makes wait_for always fail-open.
+    # Clamp to at least 1s so persisted legacy config cannot disable judging.
     # 顶层兜底：任何未预期异常都放行，绝不让判定逻辑拖垮原 LLM 流程。
     try:
         umo = event.unified_msg_origin
 
         # 0) 判定缓存查找：盲审后 prompt 与是否命中关键词无关，复核/兜底共享缓存。
-        #    策略哈希 = system_prompt + 阻断阈值，策略变更自动使旧缓存失效。
+        #    policy_hash = system_prompt + 阻断阈值 + 上下文窗口条数，
+        #    调整配置自动使旧缓存失效；历史内容本身不参与键。
         policy_hash = hashlib.sha256(
             (
-                config.llm_judge_system_prompt + "|" + str(config.llm_block_confidence)
+                config.llm_judge_system_prompt
+                + "|"
+                + str(config.llm_block_confidence)
+                + "|"
+                + str(config.recent_chat_n)
+                + "|"
+                + str(config.recent_group_m)
             ).encode("utf-8")
         ).hexdigest()
 
@@ -170,96 +204,197 @@ async def judge(
         except Exception:  # noqa: BLE001
             raw_text = ""
 
-        cache = _get_cache(config)
-        cache_key = ""
-        if cache is not None and normalize_text(raw_text):
-            cache_key = cache.make_key(group_key, sender_id, raw_text, policy_hash)
-            try:
-                cached = cache.get(cache_key)
-            except Exception as e:  # noqa: BLE001 - 缓存故障不应影响判定
-                logger.warning(f"判定缓存读取失败，走新鲜调用: {e}")
-                cached = None
-            if cached is not None:
-                metrics.incr("cache_hits")
-                logger.debug("llm_guard 判定缓存命中，复用历史结论")
-                return cached
-
-        # 1) 新鲜调用计数（仅未命中缓存时计）。
-        metrics.incr("llm_calls")
-
-        # 2) 取判定用 Provider：配置了专用 provider 则用之，否则回退会话当前 provider。
+        # Resolve provider/model before cache lookup: both the provider ID and
+        # its model fingerprint are part of the cache key.
         pid = config.llm_provider_id
         if not pid:
             pid = await context.get_current_chat_provider_id(umo)
+        provider_fingerprint = await _resolve_provider_fingerprint(context, pid)
 
-        # 3) 收集最近 n 条会话历史（人类可读化）。
-        chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
+        cache = _get_cache(config)
+        cache_key = ""
+        inflight_key = ""
+        key_factory = cache.make_key if cache is not None else make_verdict_key
+        # Empty sender_id collapses distinct users onto the same key; skip
+        # caching for those events so verdicts are never shared across users.
+        if sender_id and normalize_text(raw_text):
+            # Single-flight uses the full scope tuple even when cache is disabled
+            # (ttl=0 / size=0), so burst dedup is independent of cache TTL.
+            inflight_key = key_factory(
+                group_key,
+                sender_id,
+                raw_text,
+                policy_hash,
+                provider_fingerprint,
+            )
+            if cache is not None:
+                cache_key = inflight_key
+                try:
+                    cached = cache.get(cache_key)
+                except Exception as e:  # noqa: BLE001 - 缓存故障不应影响判定
+                    logger.warning(f"判定缓存读取失败，走新鲜调用: {e}")
+                    cached = None
+                if cached is not None:
+                    metrics.incr("cache_hits")
+                    logger.debug("llm_guard 判定缓存命中，复用历史结论")
+                    return cached
 
-        # 4) 收集最近 m 条群聊原始消息（排除当前消息自身，避免自我指涉）。
-        group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
+            inflight = _INFLIGHT.get(inflight_key)
+            if inflight is not None and not inflight.done():
+                try:
+                    result = await asyncio.shield(inflight)
+                except asyncio.CancelledError:
+                    # Follower itself was cancelled; the leader cancellation path
+                    # cancels `inflight` so followers are never left pending.
+                    raise
+                except Exception as e:  # noqa: BLE001 - 首请求异常时跟随者 fail-open
+                    logger.warning(f"llm_guard 并发判定复用失败，放行: {e}")
+                    metrics.incr("error")
+                    return (True, "", _JudgeOutcome.ERROR)
+                metrics.incr("single_flight_hits")
+                logger.debug("llm_guard 并发判定合并（single-flight），复用进行中结论")
+                return result
 
-        # 5) 组装 prompt（盲审：不含命中关键词）。
-        system_prompt = config.llm_judge_system_prompt
-        user_prompt = _build_user_prompt(event, chat_lines, group_lines)
+            inflight = asyncio.get_running_loop().create_future()
+            inflight.add_done_callback(_consume_future_exception)
+            _INFLIGHT[inflight_key] = inflight
+        else:
+            inflight = None
 
-        # 6) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
         try:
-            resp = await asyncio.wait_for(
-                context.llm_generate(
-                    chat_provider_id=pid,
-                    prompt=user_prompt,
-                    system_prompt=system_prompt,
-                ),
-                timeout=config.llm_judge_timeout,
+            verdict = await _judge_fresh(
+                event, context, config, group_buffer, pid, cache, cache_key
             )
-        except asyncio.TimeoutError:
-            logger.warning("LLM 判定超时，放行")
-            metrics.incr("timeout")
-            return (True, "", _JudgeOutcome.TIMEOUT)
-
-        # 7) 解析返回文本，提取 JSON。
-        text = (resp.completion_text if resp is not None else "") or ""
-        obj = extract_json(text)
-        if obj is None:
-            logger.warning(f"LLM 判定返回无法解析: {text[:200]}")
-            metrics.incr("unparseable")
-            return (True, "", _JudgeOutcome.UNPARSEABLE)
-
-        # 8) 判定：compliant 严格 bool + 置信度阈值（缺失 confidence 按 100，向后兼容）。
-        ok, reason, outcome, low_confidence = _decide(obj, config.llm_block_confidence)
-
-        # 9) 结果映射 metrics（UNPARSEABLE 涵盖 compliant 字段非法路径）。
-        if outcome == _JudgeOutcome.UNPARSEABLE:
-            logger.warning(
-                f"LLM 判定 compliant 字段非法，放行: {obj.get('compliant')!r}"
-            )
-            metrics.incr("unparseable")
-        elif outcome == _JudgeOutcome.LLM_REJECTED:
-            metrics.incr("rejected")
-        elif outcome == _JudgeOutcome.LLM_APPROVED:
-            if low_confidence:
-                metrics.incr("low_confidence_released")
-                logger.debug(
-                    f"llm_guard 低置信放行: conf<{config.llm_block_confidence} reason={reason!r}"
-                )
-            else:
-                metrics.incr("approved")
-
-        # 10) 缓存写入：仅确定态写入；TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。
-        if cache_key and outcome in (
-            _JudgeOutcome.LLM_APPROVED,
-            _JudgeOutcome.LLM_REJECTED,
-        ):
-            try:
-                cache.set(cache_key, (ok, reason, outcome))
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"判定缓存写入失败: {e}")
-
-        return (ok, reason, outcome)
+        except asyncio.CancelledError:
+            # Leader task cancelled: cancel the shared Future so shielded
+            # followers wake up with CancelledError instead of hanging forever.
+            if inflight is not None and not inflight.done():
+                inflight.cancel()
+            raise
+        except Exception as e:
+            if inflight is not None and not inflight.done():
+                inflight.set_exception(e)
+            raise
+        else:
+            if inflight is not None and not inflight.done():
+                inflight.set_result(verdict)
+            return verdict
+        finally:
+            if inflight is not None and _INFLIGHT.get(inflight_key) is inflight:
+                del _INFLIGHT[inflight_key]
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何异常都不应阻断主流程
         logger.warning(f"LLM 判定异常，放行: {e}")
         metrics.incr("error")
         return (True, "", _JudgeOutcome.ERROR)
+
+
+async def _judge_fresh(
+    event,
+    context,
+    config: Config,
+    group_buffer: GroupBuffer,
+    pid: str,
+    cache: JudgeCache | None,
+    cache_key: str,
+) -> tuple[bool, str, str]:
+    """Run one uncached LLM verdict and cache deterministic results."""
+    umo = event.unified_msg_origin
+    # Only build the full judging prompt on cache miss.
+    chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
+    group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
+    system_prompt = config.llm_judge_system_prompt
+    user_prompt = _build_user_prompt(event, chat_lines, group_lines)
+
+    # 1) 新鲜调用计数（仅未命中缓存时计）。
+    metrics.incr("llm_calls")
+
+    # 2) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
+    try:
+        resp = await asyncio.wait_for(
+            context.llm_generate(
+                chat_provider_id=pid,
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+            ),
+            timeout=max(1, min(300, config.llm_judge_timeout)),
+        )
+    except TimeoutError:
+        logger.warning("LLM 判定超时，放行")
+        metrics.incr("timeout")
+        return (True, "", _JudgeOutcome.TIMEOUT)
+
+    # 3) 解析返回文本，提取 JSON。
+    text = (resp.completion_text if resp is not None else "") or ""
+    obj = extract_json(text)
+    if obj is None:
+        logger.warning(f"LLM 判定返回无法解析: {text[:200]}")
+        metrics.incr("unparseable")
+        return (True, "", _JudgeOutcome.UNPARSEABLE)
+
+    # 4) 判定：compliant 严格 bool + 置信度阈值（缺失 confidence 按 100，向后兼容）。
+    ok, reason, outcome, low_confidence = _decide(obj, config.llm_block_confidence)
+
+    # 5) 结果映射 metrics（UNPARSEABLE 涵盖 compliant 字段非法路径）。
+    if outcome == _JudgeOutcome.UNPARSEABLE:
+        logger.warning(f"LLM 判定 compliant 字段非法，放行: {obj.get('compliant')!r}")
+        metrics.incr("unparseable")
+    elif outcome == _JudgeOutcome.LLM_REJECTED:
+        metrics.incr("rejected")
+    elif outcome == _JudgeOutcome.LLM_APPROVED:
+        if low_confidence:
+            metrics.incr("low_confidence_released")
+            logger.debug(
+                f"llm_guard 低置信放行: conf<{config.llm_block_confidence} reason={reason!r}"
+            )
+        else:
+            metrics.incr("approved")
+
+    # 6) 缓存写入：仅确定态写入；TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。
+    if cache_key and outcome in (
+        _JudgeOutcome.LLM_APPROVED,
+        _JudgeOutcome.LLM_REJECTED,
+    ):
+        try:
+            cache.set(cache_key, (ok, reason, outcome))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"判定缓存写入失败: {e}")
+
+    return (ok, reason, outcome)
+
+
+async def _resolve_provider_fingerprint(context, pid: str) -> str:
+    """Resolve a stable provider/model fingerprint for the cache key.
+
+    Uses the configured provider ID plus the active model name when available
+    from ``context.provider_manager`` or ``get_using_provider_async``, so
+    switching providers or models invalidates cached verdicts.
+
+    Args:
+        context: AstrBot plugin context.
+        pid: Resolved chat provider ID.
+
+    Returns:
+        Opaque string identifying the provider/model pair.
+    """
+    model = ""
+    provider_manager = getattr(context, "provider_manager", None)
+    prov = None
+    if provider_manager is not None:
+        try:
+            prov = await provider_manager.get_provider_by_id(pid)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"获取判定 Provider 实例失败: {e}")
+    if prov is None and hasattr(context, "get_using_provider_async"):
+        try:
+            prov = await context.get_using_provider_async()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"获取当前 Provider 实例失败: {e}")
+    if prov is not None:
+        try:
+            model = str(prov.get_model() or "")
+        except Exception:  # noqa: BLE001
+            model = ""
+    return f"{pid or ''}|{model}"
 
 
 def _parse_confidence(value: Any) -> int:
@@ -374,7 +509,7 @@ async def _collect_chat_history(
 ) -> list[str]:
     """收集当前会话最近 ``n`` 条 LLM 历史，格式化成可读文本行。
 
-    通过 ``conversation_manager`` 取当前会话的 ``Conversation.history``。
+    通过 ``conversations`` 取当前会话的 ``Conversation.history``。
     注意 ``history`` 实际是 ``json.dumps`` 得到的 **JSON 字符串**（见
     ``astrbot/core/conversation_mgr.py`` 中 ``_convert_conv_from_v2_to_v1``），
     本函数对此做容错：str 则尝试 ``json.loads``，已是 list 则直接用，解析
@@ -385,7 +520,7 @@ async def _collect_chat_history(
     取其中 dict 的 ``text`` 字段拼接；其它类型 ``str()`` 兜底。
 
     Args:
-        context: 提供 ``conversation_manager`` 的运行上下文。
+        context: 提供 ``conversations`` 的运行上下文。
         umo: 会话来源标识。
         n: 取末尾 n 条；``n <= 0`` 返回 ``[]``。
 
@@ -395,7 +530,7 @@ async def _collect_chat_history(
     if n <= 0:
         return []
 
-    conv_mgr = getattr(context, "conversation_manager", None)
+    conv_mgr = getattr(context, "conversations", None)
     if conv_mgr is None:
         return []
 

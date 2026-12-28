@@ -32,11 +32,13 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.api.util import get_astrbot_plugin_data_path
 
 from .llm_guard.auditor import audit
 from .llm_guard.config import (
+    DEFAULT_JUDGE_CACHE_TTL,
     DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
+    LEGACY_DEFAULT_JUDGE_CACHE_TTL,
     LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
     Config,
 )
@@ -54,7 +56,7 @@ class LLMGuardPlugin(Star):
     业务逻辑（配置/存储/匹配/审查/上下文缓冲）由各依赖模块承担。
 
     Attributes:
-        context: AstrBot 上下文，用于调用 llm_generate、conversation_manager 等。
+        context: AstrBot 上下文，用于调用 llm_generate、conversations 等。
         config: AstrBotConfig（dict 子类），含 _conf_schema.json 全部 key；
             通过 ``Config.from_config(self.config)`` 转为类型安全的运行时视图。
         storage: SQLite 持久化封装，在 ``initialize`` 中创建。
@@ -84,9 +86,7 @@ class LLMGuardPlugin(Star):
         任何单步异常都仅记日志并尽量继续，避免阻塞插件加载。
         """
         # 1. 解析并确保数据目录存在。
-        data_dir = (
-            Path(get_astrbot_data_path()) / "plugin_data" / "astrbot_plugin_llm_guard"
-        )
+        data_dir = Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_llm_guard"
         data_dir.mkdir(parents=True, exist_ok=True)
         # Create wordlist import directory (idempotent)
         (data_dir / "wordlists").mkdir(parents=True, exist_ok=True)
@@ -96,24 +96,44 @@ class LLMGuardPlugin(Star):
         self.storage = Storage(str(db_path))
         await self.storage.init()
 
-        # 3. 一次性默认判定 prompt 迁移（v1.0.3）：仅当保存值**精确等于**旧默认串
-        #    时替换为新盲审版，任何自定义 prompt 绝不动；失败仅日志，不影响初始化。
+        # 3. 一次性默认配置迁移（v1.0.3）：仅当保存值**精确等于**旧默认串/旧 TTL
+        #    时升级，任何自定义值绝不动；失败仅日志，不影响初始化。
         try:
             saved = (
                 self.config.get("llm_judge_system_prompt")
                 if isinstance(self.config, dict)
                 else None
             )
+            migrated = False
             if saved == LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT:
                 self.config["llm_judge_system_prompt"] = DEFAULT_LLM_JUDGE_SYSTEM_PROMPT
-                save = getattr(self.config, "save_config", None)
-                if callable(save):
-                    save()
+                migrated = True
                 logger.info(
                     "llm_guard: 检测到旧版默认判定 prompt,已升级为 v1.0.3 盲审版"
                 )
+            # 旧版 judge_cache_ttl 默认 300s；仅迁移仍为精确 300 的存量配置，
+            # 不覆盖用户显式设置的其它 TTL（显式设为 300 与旧默认不可区分，属一次性迁移取舍）。
+            if isinstance(self.config, dict):
+                if "judge_cache_ttl" not in self.config:
+                    self.config["judge_cache_ttl"] = DEFAULT_JUDGE_CACHE_TTL
+                    migrated = True
+                saved_ttl = self.config.get("judge_cache_ttl")
+                if (
+                    isinstance(saved_ttl, int)
+                    and not isinstance(saved_ttl, bool)
+                    and saved_ttl == LEGACY_DEFAULT_JUDGE_CACHE_TTL
+                ):
+                    self.config["judge_cache_ttl"] = DEFAULT_JUDGE_CACHE_TTL
+                    migrated = True
+                    logger.info(
+                        "llm_guard: 检测到旧版默认判定缓存 TTL=300s,已升级为 60s"
+                    )
+            if migrated:
+                save = getattr(self.config, "save_config", None)
+                if callable(save):
+                    save()
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"llm_guard 判定 prompt 迁移失败(不影响使用): {e}")
+            logger.warning(f"llm_guard 存量默认配置迁移失败(不影响使用): {e}")
 
         # 4. 读取运行时配置视图。
         cfg = Config.from_config(self.config)
@@ -302,19 +322,21 @@ class LLMGuardPlugin(Star):
             ratios = snap["ratios"]
             stats_text = (
                 f"  LLM 调用率 = {ratios['llm_call_rate']:.2%}\n"
-                f"  缓存命中率 = {ratios['cache_hit_rate']:.2%}\n"
+                f"  缓存命中率(不含并发合并) = {ratios['cache_hit_rate']:.2%}\n"
                 f"  审查消息数 audited_total = {snap.get('audited_total', 0)}\n"
                 f"  LLM 新鲜调用 llm_calls = {snap.get('llm_calls', 0)}\n"
-                f"  缓存命中 cache_hits = {snap.get('cache_hits', 0)}"
+                f"  缓存命中 cache_hits = {snap.get('cache_hits', 0)}\n"
+                f"  并发合并 single_flight_hits = {snap.get('single_flight_hits', 0)}"
             )
         except Exception as e:  # noqa: BLE001 - 统计不可用不应阻断 status 展示
             logger.warning(f"llm_guard 读取 metrics 快照失败: {e}")
             stats_text = (
                 "  LLM 调用率 = 统计不可用\n"
-                "  缓存命中率 = 统计不可用\n"
+                "  缓存命中率(不含并发合并) = 统计不可用\n"
                 "  审查消息数 audited_total = 统计不可用\n"
                 "  LLM 新鲜调用 llm_calls = 统计不可用\n"
-                "  缓存命中 cache_hits = 统计不可用"
+                "  缓存命中 cache_hits = 统计不可用\n"
+                "  并发合并 single_flight_hits = 统计不可用"
             )
         text = (
             "LLM Guard 状态：\n"

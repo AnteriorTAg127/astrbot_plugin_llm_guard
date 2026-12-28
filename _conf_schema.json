@@ -55,10 +55,10 @@
   "judge_cache_ttl": {
     "type": "int",
     "description": "判定缓存有效期（秒）",
-    "default": 300,
+    "default": 60,
     "minimum": 0,
     "maximum": 3600,
-    "hint": "相同消息在有效期内复用上次 LLM 判定结果，减少重复调用；设为 0 禁用缓存"
+    "hint": "默认 60 秒。相同消息（归一化文本 + 群 + 发送者 + 策略 + 判定模型）在有效期内复用上次 LLM 判定结果，相同键的并发判定也会合并为一次调用；缓存不含会话/群聊历史，短句如“同意”在上下文变化（含 /reset、recent_n/m 调整）时仍会复用旧结论，敏感群建议设为 0 禁用缓存"
   },
   "judge_cache_size": {
     "type": "int",

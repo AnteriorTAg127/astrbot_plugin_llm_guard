@@ -31,6 +31,7 @@ LLM 级（judge）::
 
     llm_calls                实际发起的 LLM 调用数
     cache_hits               判定缓存命中数（命中只计此项，不重复计 approved/rejected）
+    single_flight_hits       同键并发判定合并数（复用进行中结论，不计入 cache_hits）
     approved                 LLM 判定合规放行
     rejected                 LLM 判定违规（拒绝）
     low_confidence_released  低置信拒绝被阈值放行
@@ -83,8 +84,9 @@ class Metrics:
 
           - ``llm_call_rate = llm_calls / audited_total``，
             ``audited_total`` 为 0 时返回 ``0.0``。
-          - ``cache_hit_rate = cache_hits / (llm_calls + cache_hits)``，
-            分母为 0 时返回 ``0.0``。
+        - ``cache_hit_rate = cache_hits / (llm_calls + cache_hits)``，
+          分母为 0 时返回 ``0.0``；``single_flight_hits`` 单独计数，
+          不计入 ``cache_hits`` / ``cache_hit_rate``。
 
         :return: 指标快照字典；计数器部分为拷贝，调用方修改不影响内部状态。
         """
