@@ -91,6 +91,8 @@ class JudgeCache:
         形如 ``"{group_key}|{sender_id}|{policy_hash}|{provider_fingerprint}|{sha256(归一化文本)}"``。
         文本先归一化再做 sha256 并作为主键，使大小写/空白差异落到同一键；
         会话/群聊历史不参与主缓存键。
+        字段中的竖线转义为「反斜杠+竖线」、反斜杠转义为双反斜杠，避免不同字段
+        组合拼接出相同字符串（``judge`` 亦会跳过空 sender_id，不跨用户共享结论）。
 
         :param group_key: 群标识，形如 ``platform:group_id``。
         :param sender_id: 发送者 ID。
@@ -99,8 +101,18 @@ class JudgeCache:
         :param provider_fingerprint: Provider/模型标识，隔离不同判定模型。
         :return: 缓存键字符串。
         """
+
+        def _escape(value: str) -> str:
+            return value.replace("\\", "\\\\").replace("|", "\\|")
+
         digest = hashlib.sha256(normalize_text(text).encode("utf-8")).hexdigest()
-        return f"{group_key}|{sender_id}|{policy_hash}|{provider_fingerprint}|{digest}"
+        return (
+            "|".join(
+                _escape(part)
+                for part in (group_key, sender_id, policy_hash, provider_fingerprint)
+            )
+            + f"|{digest}"
+        )
 
     def get(self, key: str) -> tuple[bool, str, str] | None:
         """按键读取未过期的判定结论。

@@ -2,7 +2,7 @@
 
 ## [1.0.3] - 2026-07-20
 ### Added
-- 判定缓存（LRU + TTL + policy_hash 失效）：重复/刷屏消息复用判定结果，显著降低 LLM 调用率（`judge_cache_ttl` / `judge_cache_size` 配置，任一 ≤0 即禁用）
+- 判定缓存（LRU + TTL + policy_hash 失效）：重复/刷屏消息复用判定结果，显著降低 LLM 调用率（`judge_cache_ttl` / `judge_cache_size` 配置，任一 ≤0 即禁用）；缓存键不含会话/群聊历史，TTL 内同一文本在不同语境下复用旧判定（敏感场景可调小 TTL 或禁用），空发送者 ID 跳过缓存以避免跨用户共享结论
 - 置信度阈值 `llm_block_confidence`（默认 75）：LLM 返回置信度低于阈值的拒绝判定视为存疑放行；新默认 system prompt 要求盲审返回 confidence、存疑放行并附 few-shot 示例
 - 存量用户一次性 prompt 迁移：仍为旧版默认 prompt 的配置自动升级为新盲审版（自定义 prompt 不受影响）
 - 关键词词边界匹配 `keyword_word_boundary`（默认开启）：纯 ASCII 关键词按整词匹配，消除 `ass` 命中 `class` 等子串误判；中文等非 ASCII 词仍为子串匹配

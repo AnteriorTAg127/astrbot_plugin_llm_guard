@@ -111,13 +111,14 @@ async def judge(
     以消除「告知 LLM 命中了某关键词」带来的锚定偏误。这也保证同一文本在
     复核/兜底两条路径下 prompt 一致，从而共享判定缓存。
 
-    **缓存语义**：先解析判定 Provider/模型与完整判定 prompt（含会话历史、
-    群聊上下文），再查判定缓存（键含 group_key/sender_id/policy_hash/
-    Provider 指纹/归一化文本 sha256）；历史只影响新鲜调用的 prompt，不参与
-    缓存键，避免历史微变令缓存永不命中。命中则直接复用历史结论并计
-    ``cache_hits``，不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）
-    写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。缓存读写异常一律
-    就地兜底，不影响判定主流程。
+    **缓存语义**：缓存键为 ``group_key|sender_id|policy_hash|
+    provider_fingerprint|sha256(归一化文本)``；会话历史与群聊上下文只影响
+    新鲜调用的 prompt，不参与缓存键，避免历史微变令缓存永不命中。先解析
+    判定 Provider/模型并构造缓存键；命中则直接复用历史结论并计 ``cache_hits``，
+    不读会话历史、不构建 prompt、不调 LLM。仅确定态结论
+    （LLM_APPROVED/LLM_REJECTED）写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写
+    以便下次重试。sender 为空时跳过缓存，避免同群不同用户共享结论。
+    缓存读写异常一律就地兜底，不影响判定主流程。
 
     **置信度语义**：仅当 ``compliant=false`` 且 ``confidence >=
     config.llm_block_confidence`` 才阻断；低置信拒绝放行并计
@@ -176,21 +177,18 @@ async def judge(
         except Exception:  # noqa: BLE001
             raw_text = ""
 
-        # Resolve provider/model and the full judging prompt before cache lookup:
-        # both affect the LLM verdict and must be part of the cache key.
+        # Resolve provider/model before cache lookup: both the provider ID and
+        # its model fingerprint are part of the cache key.
         pid = config.llm_provider_id
         if not pid:
             pid = await context.get_current_chat_provider_id(umo)
         provider_fingerprint = await _resolve_provider_fingerprint(context, pid)
 
-        chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
-        group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
-        system_prompt = config.llm_judge_system_prompt
-        user_prompt = _build_user_prompt(event, chat_lines, group_lines)
-
         cache = _get_cache(config)
         cache_key = ""
-        if cache is not None and normalize_text(raw_text):
+        # Empty sender_id collapses distinct users onto the same key; skip
+        # caching for those events so verdicts are never shared across users.
+        if cache is not None and sender_id and normalize_text(raw_text):
             cache_key = cache.make_key(
                 group_key,
                 sender_id,
@@ -207,6 +205,12 @@ async def judge(
                 metrics.incr("cache_hits")
                 logger.debug("llm_guard 判定缓存命中，复用历史结论")
                 return cached
+
+        # Only build the full judging prompt on cache miss.
+        chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
+        group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
+        system_prompt = config.llm_judge_system_prompt
+        user_prompt = _build_user_prompt(event, chat_lines, group_lines)
 
         # 1) 新鲜调用计数（仅未命中缓存时计）。
         metrics.incr("llm_calls")

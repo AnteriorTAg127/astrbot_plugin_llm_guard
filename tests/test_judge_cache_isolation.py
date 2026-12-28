@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
 
 from llm_guard import judge  # noqa: E402
 from llm_guard.config import Config  # noqa: E402
-from llm_guard.judge_cache import JudgeCache  # noqa: E402
+from llm_guard.judge_cache import JudgeCache, normalize_text  # noqa: E402
 
 
 class _Event:
@@ -105,9 +106,19 @@ def cache_setup(monkeypatch):
     """Use an isolated cache instance plus controllable group-history buffer."""
     cache = JudgeCache(max_size=16, ttl_seconds=300)
     group_recent: list[str] = []
+    history_reads: list[str] = []
     monkeypatch.setattr(judge, "_get_cache", lambda config: cache)
     monkeypatch.setattr(judge, "_collect_group_recent", lambda *a: list(group_recent))
-    return SimpleNamespace(cache=cache, group_recent=group_recent)
+    real_collect_chat_history = judge._collect_chat_history
+
+    def _counting_collect_chat_history(context, umo, n):
+        history_reads.append(umo)
+        return real_collect_chat_history(context, umo, n)
+
+    monkeypatch.setattr(judge, "_collect_chat_history", _counting_collect_chat_history)
+    return SimpleNamespace(
+        cache=cache, group_recent=group_recent, history_reads=history_reads
+    )
 
 
 @pytest.mark.asyncio
@@ -160,6 +171,7 @@ async def test_cache_hits_across_different_chat_history_context(cache_setup) -> 
     assert len(context_a.calls) == 1
     assert len(context_b.calls) == 0
     assert len(cache_setup.cache) == 1
+    assert len(cache_setup.history_reads) == 1
 
 
 @pytest.mark.asyncio
@@ -176,6 +188,7 @@ async def test_cache_hits_across_different_group_history(cache_setup) -> None:
     assert len(context_a.calls) == 1
     assert len(context_b.calls) == 0
     assert len(cache_setup.cache) == 1
+    assert len(cache_setup.history_reads) == 1
 
 
 @pytest.mark.asyncio
@@ -226,3 +239,45 @@ async def test_cache_does_not_mix_verdicts_across_providers(cache_setup) -> None
 
     assert (ok_a, outcome_a) == (False, judge._JudgeOutcome.LLM_REJECTED)
     assert (ok_b, outcome_b) == (True, judge._JudgeOutcome.LLM_APPROVED)
+
+
+@pytest.mark.asyncio
+async def test_cache_skipped_for_empty_sender_id(cache_setup, monkeypatch) -> None:
+    """Empty sender IDs must never share a cached verdict across users."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    senders = iter(["userX", "", "userY", ""])
+    monkeypatch.setattr(_Event, "get_sender_id", lambda self: next(senders))
+
+    context = _Context()
+    context.responses = [
+        '{"compliant": false, "confidence": 95, "reason": "blocked"}',
+        '{"compliant": true, "confidence": 95, "reason": "ok"}',
+        '{"compliant": true, "confidence": 95, "reason": "ok"}',
+        '{"compliant": false, "confidence": 95, "reason": "blocked"}',
+    ]
+
+    first = await judge.judge(_Event(), context, cfg, None)
+    empty_x = await judge.judge(_Event(), context, cfg, None)
+    other_user = await judge.judge(_Event(), context, cfg, None)
+    empty_y = await judge.judge(_Event(), context, cfg, None)
+
+    assert first[0] is False
+    assert empty_x[0] is True
+    assert other_user[0] is True
+    assert empty_y[0] is False
+    assert len(context.calls) == 4
+    assert len(cache_setup.cache) == 2
+
+
+def test_make_key_escapes_pipe_separators() -> None:
+    """Unescaped '|' in scope fields must not allow two field tuples to collide."""
+    cache = JudgeCache(max_size=16, ttl_seconds=300)
+    text = "hello world"
+    digest = hashlib.sha256(normalize_text(text).encode("utf-8")).hexdigest()
+
+    key_a = cache.make_key("g|p", "u", text, "h", "f")
+    key_b = cache.make_key("g", "p|u", text, "h", "f")
+
+    assert key_a == f"g\\|p|u|h|f|{digest}"
+    assert key_b == f"g|p\\|u|h|f|{digest}"
+    assert key_a != key_b
