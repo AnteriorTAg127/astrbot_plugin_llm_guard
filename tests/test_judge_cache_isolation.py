@@ -18,6 +18,7 @@ if str(_PLUGIN_ROOT) not in sys.path:
 from llm_guard import judge  # noqa: E402
 from llm_guard.config import Config  # noqa: E402
 from llm_guard.judge_cache import JudgeCache, normalize_text  # noqa: E402
+from llm_guard.metrics import metrics  # noqa: E402
 
 
 class _Event:
@@ -320,6 +321,108 @@ async def test_single_flight_coalesces_concurrent_verdicts(
     assert len(context.calls) == 1
     assert len(cache_setup.cache) == 1
     assert len(cache_setup.history_reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_single_flight_with_cache_disabled(cache_setup, monkeypatch) -> None:
+    """ttl=0 disables caching but still coalesces concurrent bursts."""
+    cfg = Config.from_config({"judge_cache_ttl": 0, "judge_cache_size": 16})
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    class _SlowContext(_Context):
+        async def llm_generate(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                completion_text='{"compliant": true, "confidence": 90, "reason": "ok"}'
+            )
+
+    monkeypatch.setattr(judge, "_get_cache", lambda config: None)
+    context = _SlowContext()
+    tasks = [
+        asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+        for _ in range(5)
+    ]
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.sleep(0)
+    release.set()
+    verdicts = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+
+    assert all(v[0] is True for v in verdicts)
+    assert len(context.calls) == 1
+    assert len(cache_setup.cache) == 0
+
+
+@pytest.mark.asyncio
+async def test_single_flight_follower_cancellation_propagates(
+    cache_setup, monkeypatch
+) -> None:
+    """N1: cancelling a follower propagates CancelledError, no error metric."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    class _SlowContext(_Context):
+        async def llm_generate(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                completion_text='{"compliant": true, "confidence": 90, "reason": "ok"}'
+            )
+
+    context = _SlowContext()
+    errors_before = metrics.snapshot().get("error", 0)
+    leader = asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    follower = asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+    await asyncio.sleep(0)
+    follower.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await follower
+    release.set()
+    await asyncio.wait_for(leader, timeout=2)
+
+    assert metrics.snapshot().get("error", 0) == errors_before
+    assert len(context.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_single_flight_uses_separate_metric(
+    cache_setup, monkeypatch
+) -> None:
+    """N3: coalesced followers count single_flight_hits, not cache_hits."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    release = asyncio.Event()
+    started = asyncio.Event()
+    snap = metrics.snapshot()
+    cache_before = snap.get("cache_hits", 0)
+    sf_before = snap.get("single_flight_hits", 0)
+
+    class _SlowContext(_Context):
+        async def llm_generate(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                completion_text='{"compliant": true, "confidence": 90, "reason": "ok"}'
+            )
+
+    context = _SlowContext()
+    tasks = [
+        asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+        for _ in range(4)
+    ]
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+
+    snap_after = metrics.snapshot()
+    assert snap_after.get("cache_hits", 0) == cache_before
+    assert snap_after.get("single_flight_hits", 0) == sf_before + 3
 
 
 @pytest.mark.asyncio

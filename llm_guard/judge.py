@@ -21,7 +21,8 @@ v1.0.3 关键改进：
    （system_prompt + 阈值）与 Provider/模型指纹共同构成缓存键，文本以归一化
    sha256 作为主键，会话/群聊历史不参与缓存键，使同一文本在不同历史下也能
    命中缓存；策略或判定模型变更自动使旧缓存失效。同键并发判定通过 per-key
-   single-flight 合并为一次 LLM 调用，避免突发消息放大成本与延迟。
+   per-key single-flight 合并为一次 LLM 调用，避免突发消息放大成本与延迟；
+   single-flight 与 TTL 独立，``judge_cache_ttl=0`` 禁用缓存后仍合并并发判定。
 - **metrics**：对各路径计数，支撑 LLM 调用率/缓存命中率可观测性。
 
 设计原则（见 PRD §6 边界 / §7 非功能）：
@@ -41,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
 
-from .judge_cache import JudgeCache, normalize_text
+from .judge_cache import JudgeCache, make_verdict_key, normalize_text
 from .metrics import metrics
 from .utils import extract_json
 
@@ -51,7 +52,15 @@ if TYPE_CHECKING:
     from .group_buffer import GroupBuffer
 
 # Same-key in-flight verdicts, coalesced to a single LLM call.
+# Keyed by the full cache-key tuple; independent of TTL so that disabling the
+# cache (judge_cache_ttl=0) still coalesces concurrent bursts.
 _INFLIGHT: dict[str, asyncio.Future[tuple[bool, str, str]]] = {}
+
+
+def _consume_future_exception(future: asyncio.Future[Any]) -> None:
+    """Retrieve a leader exception so GC never logs "Future exception was never retrieved"."""
+    if not future.cancelled():
+        future.exception()
 
 
 class _JudgeOutcome:
@@ -116,15 +125,18 @@ async def judge(
     复核/兜底两条路径下 prompt 一致，从而共享判定缓存。
 
     **缓存语义**：缓存键为 ``group_key|sender_id|policy_hash|
-    provider_fingerprint|sha256(归一化文本)``；会话历史与群聊上下文只影响
-    新鲜调用的 prompt，不参与缓存键，避免历史微变令缓存永不命中。先解析
-    判定 Provider/模型并构造缓存键；命中则直接复用历史结论并计 ``cache_hits``，
-    不读会话历史、不构建 prompt、不调 LLM。仅确定态结论
-    （LLM_APPROVED/LLM_REJECTED）写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写
-    以便下次重试。sender 为空时跳过缓存，避免同群不同用户共享结论。
+    provider_fingerprint|sha256(归一化文本)``；``policy_hash`` 覆盖 system
+    prompt、阻断阈值及 ``recent_chat_n``/``recent_group_m``，但不包含会话或
+    群聊历史内容，避免历史微变令缓存永不命中。先解析判定 Provider/模型并
+    构造缓存键；命中则直接复用历史结论并计 ``cache_hits``，不读会话历史、
+    不构建 prompt、不调 LLM。仅确定态结论（LLM_APPROVED/LLM_REJECTED）
+    写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。sender 为空时
+    跳过缓存，避免同群不同用户共享结论。
     同一缓存键的并发判定通过 per-key ``asyncio.Future`` 合并（single-flight），
-    跟随者复用首请求结论并计 ``cache_hits``，不重复调用 LLM；首请求超时、
-    异常或取消时跟随者同样保守放行（fail-open），不写缓存。
+    独立于缓存 TTL（``judge_cache_ttl=0`` 仍合并并发）；跟随者复用首请求结论
+    并计 ``single_flight_hits``（不混入 ``cache_hits``），不重复调用 LLM；
+    首请求超时或异常时跟随者同样保守放行（fail-open），不写缓存；跟随者
+    自身被取消时抛出 ``CancelledError``，不额外计 error。
     缓存读写异常一律就地兜底，不影响判定主流程。
 
     **置信度语义**：仅当 ``compliant=false`` 且 ``confidence >=
@@ -149,7 +161,8 @@ async def judge(
         - ``ok=False``：不合规，阻断；``outcome=_JudgeOutcome.LLM_REJECTED``。
         - 调用方应检查 ``outcome`` 来区分真实 LLM 批准与静默失败。
 
-    Metrics 计数：``cache_hits``（仅命中）、``llm_calls``（仅新鲜调用）、
+    Metrics 计数：``cache_hits``（仅缓存命中）、``single_flight_hits``
+    （仅同键并发跟随者）、``llm_calls``（仅新鲜调用）、
     ``approved`` / ``rejected`` / ``low_confidence_released`` / ``timeout`` /
     ``unparseable`` / ``error``。
 
@@ -167,10 +180,17 @@ async def judge(
         umo = event.unified_msg_origin
 
         # 0) 判定缓存查找：盲审后 prompt 与是否命中关键词无关，复核/兜底共享缓存。
-        #    策略哈希 = system_prompt + 阻断阈值，策略变更自动使旧缓存失效。
+        #    policy_hash = system_prompt + 阻断阈值 + 上下文窗口条数，
+        #    调整配置自动使旧缓存失效；历史内容本身不参与键。
         policy_hash = hashlib.sha256(
             (
-                config.llm_judge_system_prompt + "|" + str(config.llm_block_confidence)
+                config.llm_judge_system_prompt
+                + "|"
+                + str(config.llm_block_confidence)
+                + "|"
+                + str(config.recent_chat_n)
+                + "|"
+                + str(config.recent_group_m)
             ).encode("utf-8")
         ).hexdigest()
 
@@ -193,41 +213,51 @@ async def judge(
 
         cache = _get_cache(config)
         cache_key = ""
+        inflight_key = ""
+        key_factory = cache.make_key if cache is not None else make_verdict_key
         # Empty sender_id collapses distinct users onto the same key; skip
         # caching for those events so verdicts are never shared across users.
-        if cache is not None and sender_id and normalize_text(raw_text):
-            cache_key = cache.make_key(
+        if sender_id and normalize_text(raw_text):
+            # Single-flight uses the full scope tuple even when cache is disabled
+            # (ttl=0 / size=0), so burst dedup is independent of cache TTL.
+            inflight_key = key_factory(
                 group_key,
                 sender_id,
                 raw_text,
                 policy_hash,
                 provider_fingerprint,
             )
-            try:
-                cached = cache.get(cache_key)
-            except Exception as e:  # noqa: BLE001 - 缓存故障不应影响判定
-                logger.warning(f"判定缓存读取失败，走新鲜调用: {e}")
-                cached = None
-            if cached is not None:
-                metrics.incr("cache_hits")
-                logger.debug("llm_guard 判定缓存命中，复用历史结论")
-                return cached
+            if cache is not None:
+                cache_key = inflight_key
+                try:
+                    cached = cache.get(cache_key)
+                except Exception as e:  # noqa: BLE001 - 缓存故障不应影响判定
+                    logger.warning(f"判定缓存读取失败，走新鲜调用: {e}")
+                    cached = None
+                if cached is not None:
+                    metrics.incr("cache_hits")
+                    logger.debug("llm_guard 判定缓存命中，复用历史结论")
+                    return cached
 
-            inflight = _INFLIGHT.get(cache_key)
+            inflight = _INFLIGHT.get(inflight_key)
             if inflight is not None and not inflight.done():
                 try:
                     result = await asyncio.shield(inflight)
-                except (TimeoutError, asyncio.CancelledError, Exception) as e:
-                    # 首请求超时/异常/取消：跟随者同样 fail-open，不写缓存。
+                except asyncio.CancelledError:
+                    # Leader cancelled -> propagate to follower as CancelledError
+                    # rather than counting a spurious fail-open error.
+                    raise
+                except Exception as e:  # noqa: BLE001 - 首请求异常时跟随者 fail-open
                     logger.warning(f"llm_guard 并发判定复用失败，放行: {e}")
                     metrics.incr("error")
                     return (True, "", _JudgeOutcome.ERROR)
-                metrics.incr("cache_hits")
+                metrics.incr("single_flight_hits")
                 logger.debug("llm_guard 并发判定合并（single-flight），复用进行中结论")
                 return result
 
             inflight = asyncio.get_running_loop().create_future()
-            _INFLIGHT[cache_key] = inflight
+            inflight.add_done_callback(_consume_future_exception)
+            _INFLIGHT[inflight_key] = inflight
         else:
             inflight = None
 
@@ -235,11 +265,7 @@ async def judge(
             verdict = await _judge_fresh(
                 event, context, config, group_buffer, pid, cache, cache_key
             )
-        except asyncio.CancelledError:
-            if inflight is not None and not inflight.done():
-                inflight.cancel()
-            raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             if inflight is not None and not inflight.done():
                 inflight.set_exception(e)
             raise
@@ -248,8 +274,8 @@ async def judge(
                 inflight.set_result(verdict)
             return verdict
         finally:
-            if inflight is not None and _INFLIGHT.get(cache_key) is inflight:
-                del _INFLIGHT[cache_key]
+            if inflight is not None and _INFLIGHT.get(inflight_key) is inflight:
+                del _INFLIGHT[inflight_key]
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何异常都不应阻断主流程
         logger.warning(f"LLM 判定异常，放行: {e}")
         metrics.incr("error")

@@ -18,7 +18,13 @@ __all__ = [
     "Config",
     "DEFAULT_LLM_JUDGE_SYSTEM_PROMPT",
     "LEGACY_DEFAULT_LLM_JUDGE_SYSTEM_PROMPT",
+    "DEFAULT_JUDGE_CACHE_TTL",
+    "LEGACY_DEFAULT_JUDGE_CACHE_TTL",
 ]
+
+# 存量配置迁移常量（v1.0.3）：仅当保存值精确等于旧默认 TTL 时升级到新默认。
+DEFAULT_JUDGE_CACHE_TTL = 60
+LEGACY_DEFAULT_JUDGE_CACHE_TTL = 300
 
 # 旧版（v1.0.2 及以前）判定用 system prompt 默认值，保留原样不做任何改动。
 # 仅供 main.py 在 initialize 时做存量迁移比对：仅当用户保存的 prompt 精确等于
@@ -83,7 +89,7 @@ class Config:
     llm_block_confidence: int = 75
     # v1.0.3 新增：判定缓存 TTL（秒）与容量上限，任一 ≤0 即禁用缓存。
     # 默认 60s（与 _conf_schema.json 一致）：缩短上下文相关复用的时间窗口。
-    judge_cache_ttl: int = 60
+    judge_cache_ttl: int = DEFAULT_JUDGE_CACHE_TTL
     judge_cache_size: int = 512
     # v1.0.3 新增：纯 ASCII 关键词是否按整词边界匹配（降 ass 命中 class 之类误判）。
     keyword_word_boundary: bool = True
@@ -141,7 +147,11 @@ class Config:
             llm_block_confidence=_to_int(
                 _get("llm_block_confidence", 75), 75, "llm_block_confidence"
             ),
-            judge_cache_ttl=_to_int(_get("judge_cache_ttl", 60), 60, "judge_cache_ttl"),
+            judge_cache_ttl=_to_int(
+                _get("judge_cache_ttl", DEFAULT_JUDGE_CACHE_TTL),
+                DEFAULT_JUDGE_CACHE_TTL,
+                "judge_cache_ttl",
+            ),
             judge_cache_size=_to_int(
                 _get("judge_cache_size", 512), 512, "judge_cache_size"
             ),

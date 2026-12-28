@@ -26,10 +26,36 @@ import hashlib
 import re
 import time
 
-__all__ = ["JudgeCache", "normalize_text"]
+__all__ = ["JudgeCache", "make_verdict_key", "normalize_text"]
 
 # 连续空白（含换行/制表符）压缩为单空格。
 _WHITESPACE_RE = re.compile(r"\s+")
+
+
+def make_verdict_key(
+    group_key: str,
+    sender_id: str,
+    text: str,
+    policy_hash: str,
+    provider_fingerprint: str,
+) -> str:
+    """Build a scope-limited verdict key without requiring a cache instance.
+
+    Used by single-flight when caching is disabled (``judge_cache_ttl=0``), so
+    burst coalescing remains independent of cache TTL.
+    """
+
+    def _escape(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("|", "\\|")
+
+    digest = hashlib.sha256(normalize_text(text).encode("utf-8")).hexdigest()
+    return (
+        "|".join(
+            _escape(part)
+            for part in (group_key, sender_id, policy_hash, provider_fingerprint)
+        )
+        + f"|{digest}"
+    )
 
 
 def normalize_text(text: str) -> str:
@@ -97,21 +123,13 @@ class JudgeCache:
         :param group_key: 群标识，形如 ``platform:group_id``。
         :param sender_id: 发送者 ID。
         :param text: 消息纯文本（内部先归一化）。
-        :param policy_hash: 策略哈希（调用方基于 system_prompt 与阈值计算）。
+        :param policy_hash: 策略哈希（调用方基于 system_prompt、阈值及上下文条数计算）。
         :param provider_fingerprint: Provider/模型标识，隔离不同判定模型。
         :return: 缓存键字符串。
         """
 
-        def _escape(value: str) -> str:
-            return value.replace("\\", "\\\\").replace("|", "\\|")
-
-        digest = hashlib.sha256(normalize_text(text).encode("utf-8")).hexdigest()
-        return (
-            "|".join(
-                _escape(part)
-                for part in (group_key, sender_id, policy_hash, provider_fingerprint)
-            )
-            + f"|{digest}"
+        return make_verdict_key(
+            group_key, sender_id, text, policy_hash, provider_fingerprint
         )
 
     def get(self, key: str) -> tuple[bool, str, str] | None:

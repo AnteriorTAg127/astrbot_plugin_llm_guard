@@ -770,6 +770,8 @@
         <span class="metric-item">新鲜调用<b id="m-llm-calls">—</b></span>
         <span class="metric-sep">·</span>
         <span class="metric-item">缓存命中<b id="m-cache-hits">—</b></span>
+        <span class="metric-sep">·</span>
+        <span class="metric-item">并发合并<b id="m-single-flight-hits">—</b></span>
       </div>
 
       <!-- 加载中 / 空状态 -->
@@ -1457,6 +1459,9 @@
           $("#m-cache-rate").textContent = pct(ratios.cache_hit_rate);
           $("#m-llm-calls").textContent = num(data ? data.llm_calls : undefined);
           $("#m-cache-hits").textContent = num(data ? data.cache_hits : undefined);
+          $("#m-single-flight-hits").textContent = num(
+            data ? data.single_flight_hits : undefined
+          );
           bar.style.display = "flex";
         } catch (_e) {
           bar.style.display = "none";
