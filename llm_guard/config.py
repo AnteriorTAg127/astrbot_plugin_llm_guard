@@ -82,7 +82,8 @@ class Config:
     # v1.0.3 新增：LLM 判定不合规时真正阻断所需的最低置信度（0-100），低于该值放行。
     llm_block_confidence: int = 75
     # v1.0.3 新增：判定缓存 TTL（秒）与容量上限，任一 ≤0 即禁用缓存。
-    judge_cache_ttl: int = 300
+    # 默认 60s（与 _conf_schema.json 一致）：缩短上下文相关复用的时间窗口。
+    judge_cache_ttl: int = 60
     judge_cache_size: int = 512
     # v1.0.3 新增：纯 ASCII 关键词是否按整词边界匹配（降 ass 命中 class 之类误判）。
     keyword_word_boundary: bool = True
@@ -140,9 +141,7 @@ class Config:
             llm_block_confidence=_to_int(
                 _get("llm_block_confidence", 75), 75, "llm_block_confidence"
             ),
-            judge_cache_ttl=_to_int(
-                _get("judge_cache_ttl", 300), 300, "judge_cache_ttl"
-            ),
+            judge_cache_ttl=_to_int(_get("judge_cache_ttl", 60), 60, "judge_cache_ttl"),
             judge_cache_size=_to_int(
                 _get("judge_cache_size", 512), 512, "judge_cache_size"
             ),

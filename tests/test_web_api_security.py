@@ -286,7 +286,7 @@ def test_config_from_config_clamps_to_schema_bounds() -> None:
     )
     assert cfg.llm_judge_timeout == 30
     assert cfg.llm_block_confidence == 75
-    assert cfg.judge_cache_ttl == 300
+    assert cfg.judge_cache_ttl == 60
     assert cfg.judge_cache_size == 512
     assert cfg.recent_chat_n == 10
     assert cfg.recent_group_m == 8

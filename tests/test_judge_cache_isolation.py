@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sys
 from pathlib import Path
@@ -98,7 +99,6 @@ class _ConversationManager:
         return SimpleNamespace(
             history=[{"role": "user", "content": line} for line in self.lines]
         )
-
 
 
 @pytest.fixture
@@ -281,3 +281,71 @@ def test_make_key_escapes_pipe_separators() -> None:
     assert key_a == f"g\\|p|u|h|f|{digest}"
     assert key_b == f"g|p\\|u|h|f|{digest}"
     assert key_a != key_b
+
+
+@pytest.mark.asyncio
+async def test_single_flight_coalesces_concurrent_verdicts(
+    cache_setup, monkeypatch
+) -> None:
+    """Concurrent identical verdicts trigger only one LLM call."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    class _SlowContext(_Context):
+        async def llm_generate(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                completion_text='{"compliant": false, "confidence": 95, "reason": "blocked"}'
+            )
+
+    context = _SlowContext()
+    tasks = [
+        asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+        for _ in range(10)
+    ]
+
+    # Wait until the leader is blocked inside llm_generate; followers must be
+    # waiting on the in-flight Future rather than launching their own LLM calls.
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.sleep(0)
+    release.set()
+    verdicts = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+
+    assert all(
+        v == (False, "blocked", judge._JudgeOutcome.LLM_REJECTED) for v in verdicts
+    )
+    assert len(context.calls) == 1
+    assert len(cache_setup.cache) == 1
+    assert len(cache_setup.history_reads) == 1
+
+
+@pytest.mark.asyncio
+async def test_single_flight_follower_fails_open_on_leader_timeout(
+    cache_setup, monkeypatch
+) -> None:
+    """A timing-out leader fails all followers open and writes no cache entry."""
+    cfg = Config.from_config(
+        {"judge_cache_ttl": 300, "judge_cache_size": 16, "llm_judge_timeout": 3}
+    )
+
+    class _HangingContext(_Context):
+        async def llm_generate(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            await asyncio.sleep(10)
+            return SimpleNamespace(completion_text="{}")
+
+    context = _HangingContext()
+    leader = asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+    await asyncio.sleep(0.05)
+    follower = await asyncio.wait_for(
+        judge.judge(_Event(), context, cfg, None), timeout=6
+    )
+    result = await asyncio.wait_for(leader, timeout=6)
+
+    assert follower == (True, "", judge._JudgeOutcome.TIMEOUT)
+    assert result == (True, "", judge._JudgeOutcome.TIMEOUT)
+    assert len(context.calls) == 1
+    assert len(cache_setup.cache) == 0

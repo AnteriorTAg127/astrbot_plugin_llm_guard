@@ -20,7 +20,8 @@ v1.0.3 关键改进：
 - **判定缓存**：内存 LRU+TTL，命中直接复用历史结论，不重复调 LLM；策略哈希
    （system_prompt + 阈值）与 Provider/模型指纹共同构成缓存键，文本以归一化
    sha256 作为主键，会话/群聊历史不参与缓存键，使同一文本在不同历史下也能
-   命中缓存；策略或判定模型变更自动使旧缓存失效。
+   命中缓存；策略或判定模型变更自动使旧缓存失效。同键并发判定通过 per-key
+   single-flight 合并为一次 LLM 调用，避免突发消息放大成本与延迟。
 - **metrics**：对各路径计数，支撑 LLM 调用率/缓存命中率可观测性。
 
 设计原则（见 PRD §6 边界 / §7 非功能）：
@@ -48,6 +49,9 @@ if TYPE_CHECKING:
     # 仅用于类型注解，运行期不强制 import（避免循环/初始化顺序问题）。
     from .config import Config
     from .group_buffer import GroupBuffer
+
+# Same-key in-flight verdicts, coalesced to a single LLM call.
+_INFLIGHT: dict[str, asyncio.Future[tuple[bool, str, str]]] = {}
 
 
 class _JudgeOutcome:
@@ -118,6 +122,9 @@ async def judge(
     不读会话历史、不构建 prompt、不调 LLM。仅确定态结论
     （LLM_APPROVED/LLM_REJECTED）写缓存，TIMEOUT/UNPARSEABLE/ERROR 不写
     以便下次重试。sender 为空时跳过缓存，避免同群不同用户共享结论。
+    同一缓存键的并发判定通过 per-key ``asyncio.Future`` 合并（single-flight），
+    跟随者复用首请求结论并计 ``cache_hits``，不重复调用 LLM；首请求超时、
+    异常或取消时跟随者同样保守放行（fail-open），不写缓存。
     缓存读写异常一律就地兜底，不影响判定主流程。
 
     **置信度语义**：仅当 ``compliant=false`` 且 ``confidence >=
@@ -206,73 +213,121 @@ async def judge(
                 logger.debug("llm_guard 判定缓存命中，复用历史结论")
                 return cached
 
-        # Only build the full judging prompt on cache miss.
-        chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
-        group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
-        system_prompt = config.llm_judge_system_prompt
-        user_prompt = _build_user_prompt(event, chat_lines, group_lines)
+            inflight = _INFLIGHT.get(cache_key)
+            if inflight is not None and not inflight.done():
+                try:
+                    result = await asyncio.shield(inflight)
+                except (TimeoutError, asyncio.CancelledError, Exception) as e:
+                    # 首请求超时/异常/取消：跟随者同样 fail-open，不写缓存。
+                    logger.warning(f"llm_guard 并发判定复用失败，放行: {e}")
+                    metrics.incr("error")
+                    return (True, "", _JudgeOutcome.ERROR)
+                metrics.incr("cache_hits")
+                logger.debug("llm_guard 并发判定合并（single-flight），复用进行中结论")
+                return result
 
-        # 1) 新鲜调用计数（仅未命中缓存时计）。
-        metrics.incr("llm_calls")
+            inflight = asyncio.get_running_loop().create_future()
+            _INFLIGHT[cache_key] = inflight
+        else:
+            inflight = None
 
-        # 2) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
         try:
-            resp = await asyncio.wait_for(
-                context.llm_generate(
-                    chat_provider_id=pid,
-                    prompt=user_prompt,
-                    system_prompt=system_prompt,
-                ),
-                timeout=max(1, min(300, config.llm_judge_timeout)),
+            verdict = await _judge_fresh(
+                event, context, config, group_buffer, pid, cache, cache_key
             )
-        except TimeoutError:
-            logger.warning("LLM 判定超时，放行")
-            metrics.incr("timeout")
-            return (True, "", _JudgeOutcome.TIMEOUT)
-
-        # 3) 解析返回文本，提取 JSON。
-        text = (resp.completion_text if resp is not None else "") or ""
-        obj = extract_json(text)
-        if obj is None:
-            logger.warning(f"LLM 判定返回无法解析: {text[:200]}")
-            metrics.incr("unparseable")
-            return (True, "", _JudgeOutcome.UNPARSEABLE)
-
-        # 4) 判定：compliant 严格 bool + 置信度阈值（缺失 confidence 按 100，向后兼容）。
-        ok, reason, outcome, low_confidence = _decide(obj, config.llm_block_confidence)
-
-        # 5) 结果映射 metrics（UNPARSEABLE 涵盖 compliant 字段非法路径）。
-        if outcome == _JudgeOutcome.UNPARSEABLE:
-            logger.warning(
-                f"LLM 判定 compliant 字段非法，放行: {obj.get('compliant')!r}"
-            )
-            metrics.incr("unparseable")
-        elif outcome == _JudgeOutcome.LLM_REJECTED:
-            metrics.incr("rejected")
-        elif outcome == _JudgeOutcome.LLM_APPROVED:
-            if low_confidence:
-                metrics.incr("low_confidence_released")
-                logger.debug(
-                    f"llm_guard 低置信放行: conf<{config.llm_block_confidence} reason={reason!r}"
-                )
-            else:
-                metrics.incr("approved")
-
-        # 6) 缓存写入：仅确定态写入；TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。
-        if cache_key and outcome in (
-            _JudgeOutcome.LLM_APPROVED,
-            _JudgeOutcome.LLM_REJECTED,
-        ):
-            try:
-                cache.set(cache_key, (ok, reason, outcome))
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"判定缓存写入失败: {e}")
-
-        return (ok, reason, outcome)
+        except asyncio.CancelledError:
+            if inflight is not None and not inflight.done():
+                inflight.cancel()
+            raise
+        except Exception as e:  # noqa: BLE001
+            if inflight is not None and not inflight.done():
+                inflight.set_exception(e)
+            raise
+        else:
+            if inflight is not None and not inflight.done():
+                inflight.set_result(verdict)
+            return verdict
+        finally:
+            if inflight is not None and _INFLIGHT.get(cache_key) is inflight:
+                del _INFLIGHT[cache_key]
     except Exception as e:  # noqa: BLE001 - 顶层兜底，任何异常都不应阻断主流程
         logger.warning(f"LLM 判定异常，放行: {e}")
         metrics.incr("error")
         return (True, "", _JudgeOutcome.ERROR)
+
+
+async def _judge_fresh(
+    event,
+    context,
+    config: Config,
+    group_buffer: GroupBuffer,
+    pid: str,
+    cache: JudgeCache | None,
+    cache_key: str,
+) -> tuple[bool, str, str]:
+    """Run one uncached LLM verdict and cache deterministic results."""
+    umo = event.unified_msg_origin
+    # Only build the full judging prompt on cache miss.
+    chat_lines = await _collect_chat_history(context, umo, config.recent_chat_n)
+    group_lines = _collect_group_recent(event, group_buffer, config.recent_group_m)
+    system_prompt = config.llm_judge_system_prompt
+    user_prompt = _build_user_prompt(event, chat_lines, group_lines)
+
+    # 1) 新鲜调用计数（仅未命中缓存时计）。
+    metrics.incr("llm_calls")
+
+    # 2) 调用 LLM（带超时）。超时单独捕获以给出更明确的日志。
+    try:
+        resp = await asyncio.wait_for(
+            context.llm_generate(
+                chat_provider_id=pid,
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+            ),
+            timeout=max(1, min(300, config.llm_judge_timeout)),
+        )
+    except TimeoutError:
+        logger.warning("LLM 判定超时，放行")
+        metrics.incr("timeout")
+        return (True, "", _JudgeOutcome.TIMEOUT)
+
+    # 3) 解析返回文本，提取 JSON。
+    text = (resp.completion_text if resp is not None else "") or ""
+    obj = extract_json(text)
+    if obj is None:
+        logger.warning(f"LLM 判定返回无法解析: {text[:200]}")
+        metrics.incr("unparseable")
+        return (True, "", _JudgeOutcome.UNPARSEABLE)
+
+    # 4) 判定：compliant 严格 bool + 置信度阈值（缺失 confidence 按 100，向后兼容）。
+    ok, reason, outcome, low_confidence = _decide(obj, config.llm_block_confidence)
+
+    # 5) 结果映射 metrics（UNPARSEABLE 涵盖 compliant 字段非法路径）。
+    if outcome == _JudgeOutcome.UNPARSEABLE:
+        logger.warning(f"LLM 判定 compliant 字段非法，放行: {obj.get('compliant')!r}")
+        metrics.incr("unparseable")
+    elif outcome == _JudgeOutcome.LLM_REJECTED:
+        metrics.incr("rejected")
+    elif outcome == _JudgeOutcome.LLM_APPROVED:
+        if low_confidence:
+            metrics.incr("low_confidence_released")
+            logger.debug(
+                f"llm_guard 低置信放行: conf<{config.llm_block_confidence} reason={reason!r}"
+            )
+        else:
+            metrics.incr("approved")
+
+    # 6) 缓存写入：仅确定态写入；TIMEOUT/UNPARSEABLE/ERROR 不写以便下次重试。
+    if cache_key and outcome in (
+        _JudgeOutcome.LLM_APPROVED,
+        _JudgeOutcome.LLM_REJECTED,
+    ):
+        try:
+            cache.set(cache_key, (ok, reason, outcome))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"判定缓存写入失败: {e}")
+
+    return (ok, reason, outcome)
 
 
 async def _resolve_provider_fingerprint(context, pid: str) -> str:
