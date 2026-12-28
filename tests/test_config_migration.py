@@ -25,7 +25,7 @@ assert _spec is not None and _spec.loader is not None
 main = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = main
 _spec.loader.exec_module(main)
-from llm_guard.config import (  # noqa: E402
+from llm_guard.config import (
     DEFAULT_JUDGE_CACHE_TTL,
     DEFAULT_LLM_JUDGE_SYSTEM_PROMPT,
     LEGACY_DEFAULT_JUDGE_CACHE_TTL,

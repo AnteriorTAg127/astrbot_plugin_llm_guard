@@ -322,7 +322,7 @@ class LLMGuardPlugin(Star):
             ratios = snap["ratios"]
             stats_text = (
                 f"  LLM 调用率 = {ratios['llm_call_rate']:.2%}\n"
-                f"  缓存命中率(含并发合并) = {ratios['cache_hit_rate']:.2%}\n"
+                f"  缓存命中率(不含并发合并) = {ratios['cache_hit_rate']:.2%}\n"
                 f"  审查消息数 audited_total = {snap.get('audited_total', 0)}\n"
                 f"  LLM 新鲜调用 llm_calls = {snap.get('llm_calls', 0)}\n"
                 f"  缓存命中 cache_hits = {snap.get('cache_hits', 0)}\n"
@@ -332,7 +332,7 @@ class LLMGuardPlugin(Star):
             logger.warning(f"llm_guard 读取 metrics 快照失败: {e}")
             stats_text = (
                 "  LLM 调用率 = 统计不可用\n"
-                "  缓存命中率(含并发合并) = 统计不可用\n"
+                "  缓存命中率(不含并发合并) = 统计不可用\n"
                 "  审查消息数 audited_total = 统计不可用\n"
                 "  LLM 新鲜调用 llm_calls = 统计不可用\n"
                 "  缓存命中 cache_hits = 统计不可用\n"

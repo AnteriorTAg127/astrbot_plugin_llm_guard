@@ -244,8 +244,8 @@ async def judge(
                 try:
                     result = await asyncio.shield(inflight)
                 except asyncio.CancelledError:
-                    # Leader cancelled -> propagate to follower as CancelledError
-                    # rather than counting a spurious fail-open error.
+                    # Follower itself was cancelled; the leader cancellation path
+                    # cancels `inflight` so followers are never left pending.
                     raise
                 except Exception as e:  # noqa: BLE001 - 首请求异常时跟随者 fail-open
                     logger.warning(f"llm_guard 并发判定复用失败，放行: {e}")
@@ -265,6 +265,12 @@ async def judge(
             verdict = await _judge_fresh(
                 event, context, config, group_buffer, pid, cache, cache_key
             )
+        except asyncio.CancelledError:
+            # Leader task cancelled: cancel the shared Future so shielded
+            # followers wake up with CancelledError instead of hanging forever.
+            if inflight is not None and not inflight.done():
+                inflight.cancel()
+            raise
         except Exception as e:
             if inflight is not None and not inflight.done():
                 inflight.set_exception(e)

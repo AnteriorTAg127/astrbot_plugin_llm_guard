@@ -15,10 +15,10 @@ _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 if str(_PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_ROOT))
 
-from llm_guard import judge  # noqa: E402
-from llm_guard.config import Config  # noqa: E402
-from llm_guard.judge_cache import JudgeCache, normalize_text  # noqa: E402
-from llm_guard.metrics import metrics  # noqa: E402
+from llm_guard import judge
+from llm_guard.config import Config
+from llm_guard.judge_cache import JudgeCache, normalize_text
+from llm_guard.metrics import metrics
 
 
 class _Event:
@@ -387,6 +387,43 @@ async def test_single_flight_follower_cancellation_propagates(
 
     assert metrics.snapshot().get("error", 0) == errors_before
     assert len(context.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_single_flight_leader_cancellation_propagates_to_followers(
+    cache_setup,
+) -> None:
+    """P1: cancelling the leader cancels the shared Future instead of hanging followers."""
+    cfg = Config.from_config({"judge_cache_ttl": 300, "judge_cache_size": 16})
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    class _SlowContext(_Context):
+        async def llm_generate(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                completion_text='{"compliant": true, "confidence": 90, "reason": "ok"}'
+            )
+
+    context = _SlowContext()
+    errors_before = metrics.snapshot().get("error", 0)
+    leader = asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    follower = asyncio.create_task(judge.judge(_Event(), context, cfg, None))
+    await asyncio.sleep(0)
+
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(leader, timeout=2)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(follower, timeout=2)
+
+    assert not judge._INFLIGHT
+    assert metrics.snapshot().get("error", 0) == errors_before
+    assert len(cache_setup.cache) == 0
+    release.set()
 
 
 @pytest.mark.asyncio
